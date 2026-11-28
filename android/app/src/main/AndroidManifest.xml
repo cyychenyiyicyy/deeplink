@@ -4,7 +4,7 @@
         android:label="Deeplink"
         android:name="${applicationName}"
         android:allowBackup="false"
-        android:usesCleartextTraffic="false"
+        android:usesCleartextTraffic="true"
         android:icon="@mipmap/deeplink_launcher">
         <activity
             android:name=".MainActivity"

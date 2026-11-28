@@ -27,21 +27,35 @@ class HostController extends Notifier<HostState> {
   @override
   HostState build() => const HostState();
 
-  Future<void> connect(String address, String token) async {
-    if (state.busy) return;
-    state = const HostState(busy: true);
+  Future<void> attach(DshHostConnection connection) async {
+    if (state.busy) {
+      await connection.close();
+      return;
+    }
+    final previous = state;
+    state = HostState(
+      connection: previous.connection,
+      sessions: previous.sessions,
+      busy: true,
+    );
     try {
       final client = ref.read(dshClientProvider);
-      final connection = await client.connect(
-        address: address,
-        launchToken: token,
-      );
       final sessions = await client.listSessions(connection);
       if (ref.mounted) {
         state = HostState(connection: connection, sessions: sessions);
+        unawaited(previous.connection?.close());
+      } else {
+        await connection.close();
       }
     } catch (error) {
-      if (ref.mounted) state = HostState(error: _describe(error));
+      await connection.close();
+      if (ref.mounted) {
+        state = HostState(
+          connection: previous.connection,
+          sessions: previous.sessions,
+          error: _describe(error),
+        );
+      }
     }
   }
 
@@ -72,11 +86,15 @@ class HostController extends Notifier<HostState> {
     }
   }
 
-  void disconnect() => state = const HostState();
+  void disconnect() {
+    final connection = state.connection;
+    state = const HostState();
+    unawaited(connection?.close());
+  }
 
   String _describe(Object error) => switch (error) {
     DshException() => error.message,
     TimeoutException() => '连接主机超时，请检查网络和主机地址。',
-    _ => '无法读取 DSH 主机，请检查 HTTPS 证书和网关配置。',
+    _ => '无法读取 DSH 主机，请检查连接状态后重试。',
   };
 }

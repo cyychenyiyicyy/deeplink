@@ -5,6 +5,7 @@ enum ReplyStatus { complete, generating, stopped, failed }
 enum ThinkingEffort {
   none('关闭'),
   low('低'),
+  medium('中'),
   high('高'),
   max('最高');
 
@@ -13,16 +14,115 @@ enum ThinkingEffort {
 }
 
 class ModelOption {
-  const ModelOption(this.id, this.name, this.efforts);
+  const ModelOption(this.id, this.name, this.efforts, {this.contextSize});
 
   final String id;
   final String name;
   final List<ThinkingEffort> efforts;
+  final int? contextSize;
+
+  factory ModelOption.fromJson(Map<String, dynamic> data) => ModelOption(
+    data['id'] as String,
+    data['name'] as String,
+    (data['efforts'] as List)
+        .cast<String>()
+        .map(ThinkingEffort.values.byName)
+        .toList(growable: false),
+    contextSize: data['context'] as int?,
+  );
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'name': name,
+    'efforts': [for (final effort in efforts) effort.name],
+    'context': contextSize,
+  };
+
+  static const deepSeekEfforts = [
+    ThinkingEffort.none,
+    ThinkingEffort.low,
+    ThinkingEffort.high,
+    ThinkingEffort.max,
+  ];
 
   static const defaults = [
-    ModelOption('deepseek-flash', 'DeepSeek Flash', ThinkingEffort.values),
-    ModelOption('deepseek-v4-pro', 'DeepSeek V4 Pro', ThinkingEffort.values),
+    ModelOption('deepseek-flash', 'DeepSeek Flash', deepSeekEfforts),
+    ModelOption('deepseek-v4-pro', 'DeepSeek V4 Pro', deepSeekEfforts),
   ];
+}
+
+enum ModelProtocol { openai, anthropic }
+
+class ModelEndpoint {
+  const ModelEndpoint(
+    this.id,
+    this.name,
+    this.baseUrl,
+    this.protocol, {
+    this.catalogId,
+    this.manualModel = '',
+  });
+
+  final String id;
+  final String name;
+  final String baseUrl;
+  final ModelProtocol protocol;
+  final String? catalogId;
+  final String manualModel;
+
+  static const deepSeek = ModelEndpoint(
+    'deepseek',
+    'DeepSeek',
+    'https://api.deepseek.com',
+    ModelProtocol.openai,
+    catalogId: 'deepseek',
+  );
+
+  Uri url(String resource) {
+    final base = Uri.tryParse(baseUrl.trim());
+    if (base == null ||
+        !const ['https', 'http'].contains(base.scheme) ||
+        base.host.isEmpty ||
+        base.userInfo.isNotEmpty ||
+        base.hasQuery ||
+        base.hasFragment) {
+      throw const FormatException('请输入完整的 HTTP 或 HTTPS API 地址。');
+    }
+    var path = base.path.replaceFirst(RegExp(r'/+$'), '');
+    final endpoint = protocol == ModelProtocol.anthropic
+        ? 'messages'
+        : 'chat/completions';
+    if (path.endsWith('/$endpoint')) {
+      path = path.substring(0, path.length - endpoint.length - 1);
+    }
+    if (protocol == ModelProtocol.anthropic && path.isEmpty) path = '/v1';
+    return base.replace(path: '$path/$resource');
+  }
+
+  factory ModelEndpoint.fromJson(Map<String, dynamic> value) => ModelEndpoint(
+    value['id'] as String,
+    value['name'] as String,
+    value['baseUrl'] as String,
+    ModelProtocol.values.byName(value['protocol'] as String),
+    catalogId: value['catalogId'] as String?,
+    manualModel: value['manualModel'] as String? ?? '',
+  );
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'name': name,
+    'baseUrl': baseUrl,
+    'protocol': protocol.name,
+    'catalogId': catalogId,
+    'manualModel': manualModel,
+  };
+}
+
+class ModelConnection {
+  const ModelConnection(this.endpoint, this.models);
+
+  final ModelEndpoint endpoint;
+  final List<ModelOption> models;
 }
 
 class ChatMessage {
@@ -80,6 +180,7 @@ class ChatSession {
     required this.id,
     required this.updatedAt,
     this.title = '新对话',
+    this.providerId = 'deepseek',
     this.modelId = 'deepseek-flash',
     this.effort = ThinkingEffort.none,
     this.draft = '',
@@ -89,6 +190,7 @@ class ChatSession {
   final String id;
   final DateTime updatedAt;
   final String title;
+  final String providerId;
   final String modelId;
   final ThinkingEffort effort;
   final String draft;
@@ -97,6 +199,7 @@ class ChatSession {
   ChatSession copyWith({
     DateTime? updatedAt,
     String? title,
+    String? providerId,
     String? modelId,
     ThinkingEffort? effort,
     String? draft,
@@ -106,6 +209,7 @@ class ChatSession {
       id: id,
       updatedAt: updatedAt ?? this.updatedAt,
       title: title ?? this.title,
+      providerId: providerId ?? this.providerId,
       modelId: modelId ?? this.modelId,
       effort: effort ?? this.effort,
       draft: draft ?? this.draft,

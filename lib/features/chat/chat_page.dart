@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../models/model_picker_page.dart';
 import 'chat_controller.dart';
 import 'chat_models.dart';
 
@@ -256,7 +257,6 @@ class _ChatConversationState extends ConsumerState<_ChatConversation> {
         .firstOrNull;
     final lastReply = session.messages.lastOrNull;
     final generating = lastReply?.status == ReplyStatus.generating;
-    final efforts = selectedModel?.efforts ?? const [ThinkingEffort.none];
     final canRetry = widget.state.hasKey && !widget.state.generating;
     final scheme = Theme.of(context).colorScheme;
 
@@ -279,7 +279,7 @@ class _ChatConversationState extends ConsumerState<_ChatConversation> {
                           ),
                           const SizedBox(height: 12),
                           Text(
-                            '和 DeepSeek 聊聊',
+                            '开始对话',
                             textAlign: TextAlign.center,
                             style: Theme.of(context).textTheme.headlineSmall,
                           ),
@@ -357,45 +357,21 @@ class _ChatConversationState extends ConsumerState<_ChatConversation> {
                               runSpacing: 2,
                               crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
-                                PopupMenuButton<ModelOption>(
-                                  enabled: !generating,
-                                  tooltip: '选择模型',
-                                  onSelected: controller.setModel,
-                                  itemBuilder: (context) => [
-                                    for (final model in widget.state.models)
-                                      PopupMenuItem(
-                                        value: model,
-                                        child: Text(model.name),
-                                      ),
-                                  ],
-                                  child: Chip(
-                                    label: Text(
-                                      selectedModel?.name ?? session.modelId,
-                                    ),
-                                    avatar: const Icon(
-                                      Icons.expand_more,
-                                      size: 16,
-                                    ),
+                                ActionChip(
+                                  tooltip: '模型和思考强度',
+                                  label: Text(
+                                    selectedModel?.name ?? session.modelId,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
                                   ),
+                                  avatar: const Icon(
+                                    Icons.expand_more,
+                                    size: 16,
+                                  ),
+                                  onPressed: generating
+                                      ? null
+                                      : () => showModelControls(context),
                                 ),
-                                if (efforts.length > 1)
-                                  PopupMenuButton<ThinkingEffort>(
-                                    enabled: !generating,
-                                    tooltip: '思考强度',
-                                    onSelected: controller.setEffort,
-                                    itemBuilder: (context) => [
-                                      for (final effort in efforts)
-                                        PopupMenuItem(
-                                          value: effort,
-                                          child: Text(effort.label),
-                                        ),
-                                    ],
-                                    child: Chip(
-                                      label: Text(
-                                        '思考 ${efforts.contains(session.effort) ? session.effort.label : ThinkingEffort.none.label}',
-                                      ),
-                                    ),
-                                  ),
                               ],
                             ),
                           ),
@@ -482,7 +458,7 @@ class _MessageTile extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'DeepSeek',
+            '助手',
             style: theme.textTheme.labelLarge?.copyWith(color: scheme.primary),
           ),
           const SizedBox(height: 6),

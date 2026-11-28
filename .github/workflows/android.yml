@@ -127,6 +127,10 @@ jobs:
           cd distribution
           apk="Deeplink-$GITHUB_REF_NAME-android.apk"
           sha256sum --check "$apk.sha256"
+          release_flags=(--latest)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            release_flags=(--prerelease --latest=false)
+          fi
           gh release create "$GITHUB_REF_NAME" "$apk" "$apk.sha256" \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --latest \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${release_flags[@]}" \
             --title "Deeplink $GITHUB_REF_NAME"

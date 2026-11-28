@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
 
 import 'package:http/http.dart' as http;
 
@@ -8,18 +10,46 @@ class DshException implements Exception {
   final String message;
 }
 
+String dshRequestId({bool device = false}) {
+  final random = Random.secure();
+  final bytes = List.generate(16, (_) => random.nextInt(256));
+  if (device) {
+    final millis = DateTime.now().millisecondsSinceEpoch;
+    for (var i = 0; i < 6; i++) {
+      bytes[i] = (millis >> ((5 - i) * 8)) & 255;
+    }
+  }
+  bytes[6] = (bytes[6] & 15) | (device ? 112 : 64);
+  bytes[8] = (bytes[8] & 63) | 128;
+  final hex = bytes
+      .map((value) => value.toRadixString(16).padLeft(2, '0'))
+      .join();
+  return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
+}
+
 class DshSession {
   const DshSession({
     required this.id,
     required this.title,
     this.workspace,
+    this.parent,
     this.running = false,
   });
 
   final String id;
   final String title;
   final String? workspace;
+  final String? parent;
   final bool running;
+
+  Map<String, Object?> get address => parent == null
+      ? {'kind': 'session', 'sessionId': id}
+      : {
+          'kind': 'subagent',
+          'childSessionId': id,
+          'parentSessionId': parent,
+          'mode': 'unknown',
+        };
 
   static DshSession? parse(Object? value) {
     if (value is! Map || value['sessionId'] is! String) return null;
@@ -37,6 +67,7 @@ class DshSession {
       id: id,
       title: title ?? '未命名会话',
       workspace: workspace,
+      parent: _text(value['parentSessionId']),
       running: value['running'] == true,
     );
   }
@@ -45,11 +76,91 @@ class DshSession {
       value is String && value.trim().isNotEmpty ? value : null;
 }
 
+class DshWorkspace {
+  const DshWorkspace(this.id, this.name, this.path);
+  final String id;
+  final String name;
+  final String path;
+
+  static DshWorkspace? parse(Object? raw) {
+    if (raw case {'workspaceId': final String id, 'path': final String path}) {
+      final title = raw['title'];
+      return DshWorkspace(
+        id,
+        title is String && title.isNotEmpty ? title : path,
+        path,
+      );
+    }
+    return null;
+  }
+}
+
 class DshHostConnection {
-  const DshHostConnection._(this.origin, this._cookie);
+  const DshHostConnection({
+    required this.origin,
+    required this.transport,
+    required this.call,
+    required this.watch,
+    required this.close,
+  });
 
   final Uri origin;
-  final String _cookie;
+  final String transport;
+  final Future<Object?> Function(String endpoint, Map<String, Object?> args)
+  call;
+  final Stream<Object?> Function(String endpoint, Map<String, Object?> args)
+  watch;
+  final Future<void> Function() close;
+
+  Future<List<DshWorkspace>> workspaces() async {
+    final frame = await watch(
+      'workspace/follow',
+      {},
+    ).timeout(const Duration(seconds: 20)).first;
+    if (frame case {'type': 'baseline', 'value': {'items': final List items}}) {
+      return items.map(DshWorkspace.parse).nonNulls.toList(growable: false);
+    }
+    throw const DshException('主机返回的工作区列表格式有误。');
+  }
+
+  Stream<Object?> follow(DshSession session) => watch('session/follow', {
+    'request': {
+      'address': session.address,
+      'maxMessages': 60,
+      'assistantStream': true,
+    },
+  });
+
+  Future<void> prompt(DshSession session, String text) async {
+    await call('session/prompt', {
+      'request': {
+        'requestId': dshRequestId(),
+        'sessionId': session.id,
+        'mode': 'queue',
+        'content': [
+          {'type': 'text', 'text': text},
+        ],
+      },
+    });
+  }
+
+  Future<void> stop(DshSession session) async {
+    await call('session/cancel', {
+      'request': {'sessionId': session.id},
+    });
+  }
+
+  Future<void> rename(DshSession session, String title) async {
+    await call('session/rename', {
+      'request': {'sessionId': session.id, 'title': title},
+    });
+  }
+
+  Future<void> fork(DshSession session) async {
+    await call('session/fork', {
+      'request': {'sessionId': session.id},
+    });
+  }
 }
 
 class DshClient {
@@ -57,13 +168,11 @@ class DshClient {
 
   final http.Client _http;
 
-  // DSH 的启动令牌换取主机会话 Cookie，与旧版 SSH 隧道内的 HTTP 握手相同。
   Future<DshHostConnection> connect({
     required String address,
     required String launchToken,
   }) async {
     final uri = Uri.tryParse(address.trim());
-    final token = launchToken.trim();
     if (uri == null ||
         uri.scheme != 'https' ||
         uri.host.isEmpty ||
@@ -73,13 +182,33 @@ class DshClient {
         (uri.path.isNotEmpty && uri.path != '/')) {
       throw const DshException('请输入 DSH 主机的 HTTPS 根地址。');
     }
+    final origin = Uri.parse(uri.origin);
+    return connectGateway(
+      gateway: origin,
+      display: origin,
+      launchToken: launchToken,
+    );
+  }
+
+  Future<DshHostConnection> connectGateway({
+    required Uri gateway,
+    required Uri display,
+    required String launchToken,
+    Uri? upstream,
+    Future<void> Function()? onClose,
+  }) async {
+    final token = launchToken.trim();
     if (token.isEmpty || token.length > 2048 || token.contains(RegExp(r'\s'))) {
       throw const DshException('请输入有效的 DSH 启动令牌。');
     }
-    final origin = Uri.parse(uri.origin);
+    final headers = {
+      'Origin': (upstream ?? gateway).origin,
+      if (upstream != null) 'Host': upstream.authority,
+    };
     final login = await _request(
       'GET',
-      origin.replace(path: '/', queryParameters: {'token': token}),
+      gateway.replace(path: '/', queryParameters: {'token': token}),
+      headers: headers,
     );
     final cookie = RegExp(
       r'(?:^|,\s*)(dsh-auth-[A-Za-z0-9_-]+=[A-Za-z0-9._~+/=\-]{1,8192})(?:;|,|$)',
@@ -88,33 +217,94 @@ class DshClient {
         cookie == null) {
       throw const DshException('主机未确认登录，请核对地址和启动令牌。');
     }
-    return DshHostConnection._(origin, cookie);
+    headers['Cookie'] = cookie;
+    final streams = <WebSocket>{};
+    var closed = false;
+    return DshHostConnection(
+      origin: display,
+      transport: upstream == null ? 'HTTPS 网关' : 'SSH 主机',
+      call: (method, args) {
+        if (closed) throw const DshException('主机连接已断开。');
+        return _call(gateway, headers, method, args);
+      },
+      watch: (method, args) async* {
+        if (closed) throw const DshException('主机连接已断开。');
+        final url = gateway.replace(
+          scheme: gateway.scheme == 'https' ? 'wss' : 'ws',
+          path: '/api/remote.mux',
+        );
+        final socket = await WebSocket.connect(
+          url.toString(),
+          headers: headers,
+        ).timeout(const Duration(seconds: 20));
+        final id = dshRequestId();
+        try {
+          if (closed) return;
+          streams.add(socket);
+          socket.add(
+            jsonEncode({
+              'type': 'open',
+              'streamId': id,
+              'endpoint': method,
+              'payload': {'args': args},
+            }),
+          );
+          await for (final raw in socket) {
+            if (raw is! String || raw.length > 16 * 1024 * 1024) {
+              throw const DshException('主机流返回了无效数据。');
+            }
+            final frame = jsonDecode(raw);
+            if (frame is! Map || frame['streamId'] != id) continue;
+            if (frame['type'] == 'end') return;
+            if (frame['type'] == 'error') throw const DshException('主机关闭了数据流。');
+            if (frame['type'] == 'item') yield frame['value'];
+          }
+        } finally {
+          streams.remove(socket);
+          await socket.close();
+        }
+      },
+      close: () async {
+        closed = true;
+        final active = streams.toList();
+        streams.clear();
+        await Future.wait(active.map((socket) => socket.close()));
+        await onClose?.call();
+      },
+    );
   }
 
   Future<List<DshSession>> listSessions(DshHostConnection host) async {
-    const method = 'session/list';
-    final rpcId = 'deeplink-${DateTime.now().microsecondsSinceEpoch}';
+    final value = await host.call('session/list', {
+      '_request': <String, Object?>{},
+    });
+    final items = value is Map ? value['items'] : value;
+    if (items is! List) throw const DshException('主机的会话列表格式不受支持。');
+    return items.map(DshSession.parse).nonNulls.toList(growable: false);
+  }
+
+  Future<Object?> _call(
+    Uri gateway,
+    Map<String, String> headers,
+    String method,
+    Map<String, Object?> args,
+  ) async {
+    final rpcId = dshRequestId();
     final response = await _request(
       'POST',
-      host.origin.replace(path: '/api/$method'),
-      headers: {
-        'Cookie': host._cookie,
-        'Origin': host.origin.origin,
-        'Content-Type': 'application/json',
-      },
+      gateway.replace(path: '/api/$method'),
+      headers: {...headers, 'Content-Type': 'application/json'},
       body: jsonEncode({
         'type': 'client-request',
         'rpcId': rpcId,
         'method': method,
-        'payload': {
-          'args': {'_request': <String, Object?>{}},
-        },
+        'payload': {'args': args},
       }),
     );
     if (response.statusCode != 200) {
       throw DshException(switch (response.statusCode) {
         401 || 403 => '主机会话已失效，请重新连接。',
-        _ => '无法读取主机会话（HTTP ${response.statusCode}）。',
+        _ => '主机请求失败（HTTP ${response.statusCode}）。',
       });
     }
     final frame = jsonDecode(utf8.decode(response.bodyBytes));
@@ -122,14 +312,9 @@ class DshClient {
         frame['type'] != 'server-response' ||
         frame['rpcId'] != rpcId ||
         frame['result'] is! Map) {
-      throw const DshException('主机返回了无效的会话响应。');
+      throw const DshException('主机返回了无效的响应。');
     }
-    final result = frame['result'] as Map;
-    if (result['ok'] != true) throw const DshException('主机拒绝读取会话列表。');
-    final value = result['value'];
-    final items = value is Map ? value['items'] : value;
-    if (items is! List) throw const DshException('主机的会话列表格式不受支持。');
-    return items.map(DshSession.parse).nonNulls.toList(growable: false);
+    return unwrapDshResult(frame['result']);
   }
 
   Future<http.Response> _request(
@@ -155,4 +340,13 @@ class DshClient {
       abort.complete();
     }
   }
+}
+
+Object? unwrapDshResult(Object? result) {
+  if (result case {'ok': true, 'value': final Object? value}) return value;
+  if (result case {'ok': true}) return null;
+  if (result case {'ok': false, 'error': {'message': final String message}}) {
+    throw DshException(message);
+  }
+  throw const DshException('主机拒绝了请求或返回格式不受支持。');
 }

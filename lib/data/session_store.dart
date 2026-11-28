@@ -20,7 +20,7 @@ class SessionStore extends GeneratedDatabase {
   });
 
   @override
-  int get schemaVersion => 1;
+  int get schemaVersion => 2;
 
   @override
   Iterable<TableInfo<Table, Object?>> get allTables => const [];
@@ -31,6 +31,7 @@ class SessionStore extends GeneratedDatabase {
     CREATE TABLE conversations (
       id TEXT PRIMARY KEY NOT NULL,
       title TEXT NOT NULL,
+      provider_id TEXT NOT NULL DEFAULT 'deepseek',
       model_id TEXT NOT NULL,
       effort TEXT NOT NULL,
       draft TEXT NOT NULL,
@@ -38,6 +39,13 @@ class SessionStore extends GeneratedDatabase {
       messages TEXT NOT NULL
     )
   '''),
+    onUpgrade: (_, from, to) async {
+      if (from < 2) {
+        await customStatement(
+          "ALTER TABLE conversations ADD COLUMN provider_id TEXT NOT NULL DEFAULT 'deepseek'",
+        );
+      }
+    },
   );
 
   Future<List<ChatSession>> readSessions() async {
@@ -49,6 +57,7 @@ class SessionStore extends GeneratedDatabase {
         ChatSession(
           id: row.read<String>('id'),
           title: row.read<String>('title'),
+          providerId: row.read<String>('provider_id'),
           modelId: row.read<String>('model_id'),
           effort: ThinkingEffort.values.byName(row.read<String>('effort')),
           draft: row.read<String>('draft'),
@@ -66,15 +75,16 @@ class SessionStore extends GeneratedDatabase {
 
   Future<void> saveSession(ChatSession session) => customStatement(
     '''
-    INSERT INTO conversations (id, title, model_id, effort, draft, updated_at, messages)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO conversations (id, title, provider_id, model_id, effort, draft, updated_at, messages)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
-      title = excluded.title, model_id = excluded.model_id, effort = excluded.effort,
+      title = excluded.title, provider_id = excluded.provider_id, model_id = excluded.model_id, effort = excluded.effort,
       draft = excluded.draft, updated_at = excluded.updated_at, messages = excluded.messages
   ''',
     [
       session.id,
       session.title,
+      session.providerId,
       session.modelId,
       session.effort.name,
       session.draft,

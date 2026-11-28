@@ -1,30 +1,35 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:characters/characters.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/app_services.dart';
+import '../models/model_catalog.dart';
 import 'chat_models.dart';
-import 'deepseek_client.dart';
+import 'model_api_client.dart';
 
 class ChatState {
   const ChatState({
     required this.sessions,
     required this.activeId,
-    required this.hasKey,
-    this.models = ModelOption.defaults,
+    this.connections = const {},
     this.storageError = false,
   });
 
   final List<ChatSession> sessions;
   final String activeId;
-  final bool hasKey;
-  final List<ModelOption> models;
+  final Map<String, ModelConnection> connections;
   final bool storageError;
 
   ChatSession get active =>
       sessions.firstWhere((session) => session.id == activeId);
+
+  bool get hasKey => connections.containsKey(active.providerId);
+  List<ModelOption> get models =>
+      connections[active.providerId]?.models ??
+      (active.providerId == 'deepseek' ? ModelOption.defaults : const []);
 
   bool get generating => sessions.any(
     (session) => session.messages.lastOrNull?.status == ReplyStatus.generating,
@@ -33,14 +38,12 @@ class ChatState {
   ChatState copyWith({
     List<ChatSession>? sessions,
     String? activeId,
-    bool? hasKey,
-    List<ModelOption>? models,
+    Map<String, ModelConnection>? connections,
     bool? storageError,
   }) => ChatState(
     sessions: sessions ?? this.sessions,
     activeId: activeId ?? this.activeId,
-    hasKey: hasKey ?? this.hasKey,
-    models: models ?? this.models,
+    connections: connections ?? this.connections,
     storageError: storageError ?? this.storageError,
   );
 }
@@ -50,7 +53,9 @@ final chatProvider = AsyncNotifierProvider<ChatController, ChatState>(
 );
 
 class ChatController extends AsyncNotifier<ChatState> {
-  static const _secretKey = 'deepseek.api-key';
+  static const _legacySecretKey = 'deepseek.api-key';
+  static const _accountsKey = 'deeplink.model-accounts.v1';
+  Map<String, ({ModelConnection connection, String key})> _accounts = {};
   final _random = Random.secure();
   Completer<void>? _abort;
 
@@ -60,27 +65,70 @@ class ChatController extends AsyncNotifier<ChatState> {
     final secrets = ref.watch(secretsProvider);
     ref.onDispose(stop);
     final saved = await store.readSessions();
-    final key = await secrets.read(key: _secretKey);
+    final stored = await secrets.read(key: _accountsKey);
+    _accounts = {};
+    if (stored == null) {
+      final legacy = await secrets.read(key: _legacySecretKey);
+      if (legacy != null && legacy.isNotEmpty) {
+        _accounts['deepseek'] = (
+          connection: const ModelConnection(
+            ModelEndpoint.deepSeek,
+            ModelOption.defaults,
+          ),
+          key: legacy,
+        );
+      }
+    } else {
+      for (final data
+          in (jsonDecode(stored) as List).cast<Map<String, dynamic>>()) {
+        final endpoint = ModelEndpoint.fromJson(
+          data['endpoint'] as Map<String, dynamic>,
+        );
+        final models = (data['models'] as List)
+            .cast<Map<String, dynamic>>()
+            .map(ModelOption.fromJson)
+            .toList(growable: false);
+        _accounts[endpoint.id] = (
+          connection: ModelConnection(endpoint, models),
+          key: data['key'] as String,
+        );
+      }
+    }
     final sessions = saved.isEmpty ? [_newSession()] : saved;
     return ChatState(
       sessions: sessions,
       activeId: sessions.first.id,
-      hasKey: key?.isNotEmpty ?? false,
+      connections: _connections,
     );
   }
 
-  ChatSession _newSession({String modelId = 'deepseek-flash'}) {
+  Map<String, ModelConnection> get _connections => {
+    for (final entry in _accounts.entries) entry.key: entry.value.connection,
+  };
+
+  ChatSession _newSession({
+    String modelId = 'deepseek-flash',
+    String providerId = 'deepseek',
+  }) {
     final id = List.generate(
       16,
       (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
     ).join();
-    return ChatSession(id: id, updatedAt: DateTime.now(), modelId: modelId);
+    return ChatSession(
+      id: id,
+      updatedAt: DateTime.now(),
+      modelId: modelId,
+      providerId: providerId,
+    );
   }
 
   void newSession() {
     final current = state.requireValue;
     if (current.active.messages.isEmpty && current.active.draft.isEmpty) return;
-    final session = _newSession(modelId: current.active.modelId);
+    final session = _newSession(
+      modelId: current.active.modelId,
+      providerId: current.active.providerId,
+    );
     state = AsyncData(
       current.copyWith(
         sessions: [session, ...current.sessions],
@@ -100,43 +148,96 @@ class ChatController extends AsyncNotifier<ChatState> {
     unawaited(_update(session.copyWith(draft: value)));
   }
 
-  void setModel(ModelOption model) {
+  void setModel(String providerId, ModelOption model) {
     final session = state.requireValue.active;
+    if (session.providerId == providerId && session.modelId == model.id) return;
     unawaited(
-      _update(session.copyWith(modelId: model.id, effort: ThinkingEffort.none)),
+      _update(
+        session.copyWith(
+          providerId: providerId,
+          modelId: model.id,
+          effort: ThinkingEffort.none,
+        ),
+      ),
     );
   }
 
   void setEffort(ThinkingEffort effort) {
-    unawaited(_update(state.requireValue.active.copyWith(effort: effort)));
+    final session = state.requireValue.active;
+    if (session.effort == effort) return;
+    unawaited(_update(session.copyWith(effort: effort)));
   }
 
-  Future<void> saveKey(String input) async {
-    final key = input.trim();
+  Future<bool> saveProvider(ModelEndpoint endpoint, String input) async {
+    final previous = _accounts[endpoint.id];
+    final key =
+        input.trim().isEmpty &&
+            previous?.connection.endpoint.baseUrl == endpoint.baseUrl &&
+            previous?.connection.endpoint.protocol == endpoint.protocol
+        ? previous!.key
+        : input.trim();
     if (key.isEmpty || key.contains(RegExp(r'\s'))) {
-      throw const ChatApiException('请输入有效的 DeepSeek API Key。');
+      throw const ChatApiException('请输入有效的 API Key。');
     }
-    final client = ref.read(deepSeekClientProvider);
-    final secrets = ref.read(secretsProvider);
-    final models = await client.listModels(key);
-    await secrets.write(key: _secretKey, value: key);
+    endpoint.url('models');
+    final client = ref.read(modelApiClientProvider);
+    final catalog = await ref.read(modelCatalogProvider.future);
+    final known = catalog.forEndpoint(endpoint);
+    List<ModelOption> models;
+    var verified = true;
+    try {
+      models = await client.listModels(key, endpoint: endpoint, catalog: known);
+    } on ChatApiException catch (error) {
+      if (known.isEmpty || ![404, 405, 501].contains(error.statusCode)) rethrow;
+      models = known;
+      verified = false;
+    }
+    if (endpoint.manualModel.isNotEmpty &&
+        !models.any((model) => model.id == endpoint.manualModel)) {
+      models = [
+        ...models,
+        known.firstWhere((model) => model.id == endpoint.manualModel),
+      ];
+    }
+    await _saveAccounts({
+      ..._accounts,
+      endpoint.id: (connection: ModelConnection(endpoint, models), key: key),
+    });
     if (ref.mounted) {
-      state = AsyncData(
-        state.requireValue.copyWith(hasKey: true, models: models),
-      );
+      final active = state.requireValue.active;
+      if (!state.requireValue.hasKey ||
+          (active.providerId == endpoint.id &&
+              !models.any((model) => model.id == active.modelId))) {
+        setModel(endpoint.id, models.first);
+      }
     }
+    return verified;
   }
 
-  Future<void> clearKey() async {
-    await ref.read(secretsProvider).delete(key: _secretKey);
-    if (ref.mounted) {
-      state = AsyncData(
-        state.requireValue.copyWith(
-          hasKey: false,
-          models: ModelOption.defaults,
-        ),
-      );
-    }
+  Future<void> removeProvider(String id) =>
+      _saveAccounts({..._accounts}..remove(id));
+
+  Future<void> _saveAccounts(
+    Map<String, ({ModelConnection connection, String key})> accounts,
+  ) async {
+    await ref
+        .read(secretsProvider)
+        .write(
+          key: _accountsKey,
+          value: jsonEncode([
+            for (final account in accounts.values)
+              {
+                'endpoint': account.connection.endpoint.toJson(),
+                'models': account.connection.models
+                    .map((model) => model.toJson())
+                    .toList(),
+                'key': account.key,
+              },
+          ]),
+        );
+    if (!ref.mounted) return;
+    _accounts = accounts;
+    state = AsyncData(state.requireValue.copyWith(connections: _connections));
   }
 
   Future<void> send({bool retry = false}) async {
@@ -160,8 +261,8 @@ class ChatController extends AsyncNotifier<ChatState> {
           ];
     final abort = Completer<void>();
     _abort = abort;
-    final client = ref.read(deepSeekClientProvider);
-    final secrets = ref.read(secretsProvider);
+    final client = ref.read(modelApiClientProvider);
+    final account = _accounts[session.providerId];
     var reply = const ChatMessage(
       role: MessageRole.assistant,
       status: ReplyStatus.generating,
@@ -177,9 +278,8 @@ class ChatController extends AsyncNotifier<ChatState> {
     );
     try {
       await _update(liveSession, promote: true);
-      final key = await secrets.read(key: _secretKey);
-      if (key == null || key.isEmpty) {
-        throw const ChatApiException('请先设置 DeepSeek API Key。');
+      if (account == null) {
+        throw const ChatApiException('请先在设置中连接模型供应商。');
       }
       if (!abort.isCompleted) {
         final model = current.models
@@ -190,7 +290,8 @@ class ChatController extends AsyncNotifier<ChatState> {
             : session.effort;
         var lastSave = DateTime.now();
         await for (final delta in client.streamReply(
-          key: key,
+          key: account.key,
+          endpoint: account.connection.endpoint,
           modelId: session.modelId,
           effort: effort,
           messages: _context(requestMessages),
@@ -220,7 +321,7 @@ class ChatController extends AsyncNotifier<ChatState> {
               status: ReplyStatus.failed,
               error: switch (error) {
                 ChatApiException() => error.message,
-                TimeoutException() => 'DeepSeek 响应超时，已收到的内容已保留。',
+                TimeoutException() => '模型响应超时，已收到的内容已保留。',
                 _ => '连接中断或响应无效，请重试。',
               },
             );

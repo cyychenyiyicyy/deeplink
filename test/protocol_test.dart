@@ -2,13 +2,121 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:deeplink/features/chat/chat_models.dart';
-import 'package:deeplink/features/chat/deepseek_client.dart';
+import 'package:deeplink/features/chat/model_api_client.dart';
 import 'package:deeplink/features/hosts/dsh_client.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  test(
+    'Anthropic-compatible APIs retain the configured path and stream thinking',
+    () async {
+      const endpoint = ModelEndpoint(
+        'custom-claude',
+        'Messages proxy',
+        'https://provider.example.test/tenant/v1/messages',
+        ModelProtocol.anthropic,
+      );
+      final methods = <String>[];
+      final client = ModelApiClient(
+        MockClient((request) async {
+          methods.add(request.method);
+          expect(request.headers['x-api-key'], 'test-key');
+          expect(request.headers['anthropic-version'], '2023-06-01');
+          expect(request.headers['authorization'], isNull);
+          expect(request.followRedirects, isFalse);
+          if (request.method == 'GET') {
+            expect(request.url.path, '/tenant/v1/models');
+            return http.Response(
+              '{"data":[{"id":"claude-test","display_name":"Claude Test"}]}',
+              200,
+            );
+          }
+          expect(request.url.path, '/tenant/v1/messages');
+          final body = jsonDecode(request.body) as Map;
+          expect(body['thinking'], {'type': 'adaptive'});
+          expect(body['output_config'], {'effort': 'high'});
+          expect(body['max_tokens'], greaterThan(0));
+          return http.Response(
+            'event: content_block_delta\n'
+            'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"checking"}}\n\n'
+            'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ready"}}\n\n'
+            'data: {"type":"message_stop"}\n\n',
+            200,
+            headers: {'content-type': 'text/event-stream'},
+          );
+        }),
+      );
+      final models = await client.listModels(
+        'test-key',
+        endpoint: endpoint,
+        catalog: const [
+          ModelOption('claude-test', 'Claude', [
+            ThinkingEffort.none,
+            ThinkingEffort.high,
+          ], contextSize: 1000),
+        ],
+      );
+      expect(models.single.name, 'Claude Test');
+      expect(models.single.contextSize, 1000);
+      expect(models.single.efforts.last, ThinkingEffort.high);
+      final deltas = await client
+          .streamReply(
+            key: 'test-key',
+            endpoint: endpoint,
+            modelId: models.single.id,
+            effort: models.single.efforts.last,
+            messages: const [
+              ChatMessage(role: MessageRole.user, text: 'Hello'),
+            ],
+            abort: Completer<void>().future,
+          )
+          .toList();
+      expect(methods, ['GET', 'POST']);
+      expect(deltas.first.reasoning, 'checking');
+      expect(deltas.last.text, 'ready');
+    },
+  );
+
+  test(
+    'Custom OpenAI endpoints send a bearer key and omit the default effort',
+    () async {
+      final client = ModelApiClient(
+        MockClient((request) async {
+          expect(request.url.path, '/api/v1/chat/completions');
+          expect(request.headers['authorization'], 'Bearer custom-key');
+          final body = jsonDecode(request.body) as Map;
+          expect(body['model'], 'custom-model');
+          expect(body.containsKey('reasoning_effort'), isFalse);
+          return http.Response(
+            'data: {"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}\n\n',
+            200,
+            headers: {'content-type': 'text/event-stream'},
+          );
+        }),
+      );
+      final reply = await client
+          .streamReply(
+            key: 'custom-key',
+            endpoint: const ModelEndpoint(
+              'test',
+              'Custom',
+              'https://provider.example.test/api/v1/',
+              ModelProtocol.openai,
+            ),
+            modelId: 'custom-model',
+            effort: ThinkingEffort.none,
+            messages: const [
+              ChatMessage(role: MessageRole.user, text: 'Hello'),
+            ],
+            abort: Completer<void>().future,
+          )
+          .single;
+      expect(reply.text, 'answer');
+    },
+  );
+
   test(
     'DeepSeek keeps UTF-8 text and reasoning intact across split chunks',
     () async {
@@ -18,7 +126,7 @@ void main() {
         'data: {"choices":[{"delta":{"content":"你好🌙"}}]}\n\n'
         'data: [DONE]\n\n',
       );
-      final client = DeepSeekClient(
+      final client = ModelApiClient(
         MockClient.streaming((request, bytes) async {
           expect(
             request.url,
@@ -55,7 +163,7 @@ void main() {
   test(
     'DeepSeek signals a truncated stream after preserving received text',
     () async {
-      final client = DeepSeekClient(
+      final client = ModelApiClient(
         MockClient(
           (request) async => http.Response(
             'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n',

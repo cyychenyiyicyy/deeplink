@@ -4,12 +4,17 @@ import 'package:material_ui/material_ui.dart';
 
 import 'features/chat/chat_page.dart';
 import 'features/hosts/host_page.dart';
+import 'features/models/model_picker_page.dart';
 import 'features/settings/settings_page.dart';
 
 void main() => runApp(const ProviderScope(child: DeeplinkApp()));
 
 final _router = GoRouter(
   routes: [
+    GoRoute(
+      path: '/models',
+      builder: (context, state) => const ModelPickerPage(),
+    ),
     ShellRoute(
       builder: (context, state, child) =>
           _AppShell(path: state.uri.path, child: child),
@@ -72,42 +77,43 @@ class _AppShell extends StatelessWidget {
       builder: (context, constraints) {
         final wide = constraints.maxWidth >= 600;
         return Scaffold(
-          appBar: AppBar(
-            title: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  Icons.link_rounded,
-                  color: Theme.of(context).colorScheme.primary,
-                ),
-                const SizedBox(width: 9),
-                const Text('Deeplink'),
-              ],
-            ),
-          ),
-          body: wide
-              ? Row(
-                  children: [
-                    SafeArea(
-                      child: NavigationRail(
-                        selectedIndex: index,
-                        onDestinationSelected: navigate,
-                        labelType: NavigationRailLabelType.all,
-                        destinations: [
-                          for (var i = 0; i < _routes.length; i++)
-                            NavigationRailDestination(
-                              icon: Icon(_icons[i]),
-                              selectedIcon: Icon(_selectedIcons[i]),
-                              label: Text(_labels[i]),
+          body: SafeArea(
+            bottom: false,
+            child: wide
+                ? Row(
+                    children: [
+                      SafeArea(
+                        child: NavigationRail(
+                          leading: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            child: Tooltip(
+                              message: 'Deeplink',
+                              child: Icon(
+                                Icons.link_rounded,
+                                size: 22,
+                                color: Theme.of(context).colorScheme.primary,
+                              ),
                             ),
-                        ],
+                          ),
+                          selectedIndex: index,
+                          onDestinationSelected: navigate,
+                          labelType: NavigationRailLabelType.all,
+                          destinations: [
+                            for (var i = 0; i < _routes.length; i++)
+                              NavigationRailDestination(
+                                icon: Icon(_icons[i]),
+                                selectedIcon: Icon(_selectedIcons[i]),
+                                label: Text(_labels[i]),
+                              ),
+                          ],
+                        ),
                       ),
-                    ),
-                    const VerticalDivider(width: 1),
-                    Expanded(child: child),
-                  ],
-                )
-              : child,
+                      const VerticalDivider(width: 1),
+                      Expanded(child: child),
+                    ],
+                  )
+                : child,
+          ),
           bottomNavigationBar:
               !wide && MediaQuery.viewInsetsOf(context).bottom == 0
               ? NavigationBar(
