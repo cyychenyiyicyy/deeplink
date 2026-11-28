@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../data/app_services.dart';
 import 'dsh_client.dart';
 import 'relay_dsh.dart';
+import 'relay_login_dialog.dart';
 import 'ssh_dsh.dart';
 
 enum HostConnectionKind {
@@ -28,7 +29,9 @@ class HostConnectionPage extends ConsumerStatefulWidget {
 }
 
 class _HostConnectionPageState extends ConsumerState<HostConnectionPage> {
-  final _address = TextEditingController();
+  late final _address = TextEditingController(
+    text: widget.kind == HostConnectionKind.relay ? defaultRelayServer : '',
+  );
   final _port = TextEditingController(text: '22');
   final _user = TextEditingController();
   final _password = TextEditingController();
@@ -37,13 +40,26 @@ class _HostConnectionPageState extends ConsumerState<HostConnectionPage> {
   final _webPort = TextEditingController();
   final _token = TextEditingController();
   RelayAccount? _account;
+  List<RelayLoginProvider> _providers = [];
+  Timer? _providerDebounce;
+  bool _loadingProviders = false;
+  bool _providerError = false;
   bool _busy = false;
   bool _launch = true;
   bool _privateKey = false;
   String? _error;
 
   @override
+  void initState() {
+    super.initState();
+    if (widget.kind == HostConnectionKind.relay) {
+      unawaited(_loadProviders());
+    }
+  }
+
+  @override
   void dispose() {
+    _providerDebounce?.cancel();
     for (final field in [
       _address,
       _port,
@@ -57,6 +73,81 @@ class _HostConnectionPageState extends ConsumerState<HostConnectionPage> {
       field.dispose();
     }
     super.dispose();
+  }
+
+  Future<void> _loadProviders() async {
+    final server = _address.text.trim();
+    setState(() {
+      _providers = [];
+      _loadingProviders = true;
+      _providerError = false;
+    });
+    try {
+      final providers = await ref.read(relayDshProvider).loginProviders(server);
+      if (mounted && _address.text.trim() == server) {
+        setState(() => _providers = providers);
+      }
+    } catch (_) {
+      if (mounted && _address.text.trim() == server) {
+        setState(() => _providerError = true);
+      }
+    } finally {
+      if (mounted && _address.text.trim() == server) {
+        setState(() => _loadingProviders = false);
+      }
+    }
+  }
+
+  void _changeServer(String _) {
+    _providerDebounce?.cancel();
+    setState(() {
+      _providers = [];
+      _loadingProviders = true;
+      _providerError = false;
+    });
+    _providerDebounce = Timer(const Duration(milliseconds: 500), () {
+      unawaited(_loadProviders());
+    });
+  }
+
+  Future<void> _authorize(
+    RelayLoginProvider provider, {
+    required bool qr,
+  }) async {
+    if (_busy) return;
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final client = ref.read(relayDshProvider);
+      final authorization = await client.beginAuthorization(
+        _address.text,
+        provider,
+      );
+      if (!mounted) return;
+      final account = await showDialog<RelayAccount>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => RelayLoginDialog(
+          client: client,
+          authorization: authorization,
+          providerName: provider.name,
+          showQr: qr,
+        ),
+      );
+      if (mounted && account != null) {
+        setState(() {
+          _account = account;
+          _password.clear();
+        });
+      }
+    } catch (error) {
+      _setError(error);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Future<bool> _trust(String fingerprint) async {
@@ -156,17 +247,21 @@ class _HostConnectionPageState extends ConsumerState<HostConnectionPage> {
         await connection.close();
       }
     } catch (error) {
-      if (mounted) {
-        setState(
-          () => _error = switch (error) {
-            DshException() => error.message,
-            TimeoutException() => '连接超时，请检查主机状态和网络。',
-            _ => '连接失败，请核对地址、认证和主机状态。',
-          },
-        );
-      }
+      _setError(error);
     } finally {
       if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _setError(Object error) {
+    if (mounted) {
+      setState(
+        () => _error = switch (error) {
+          DshException() => error.message,
+          TimeoutException() => '连接超时，请检查主机状态和网络。',
+          _ => '连接失败，请核对地址、认证和主机状态。',
+        },
+      );
     }
   }
 
@@ -177,6 +272,7 @@ class _HostConnectionPageState extends ConsumerState<HostConnectionPage> {
     TextInputType? keyboard,
     int lines = 1,
     String? hint,
+    ValueChanged<String>? onChanged,
   }) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
@@ -188,6 +284,7 @@ class _HostConnectionPageState extends ConsumerState<HostConnectionPage> {
         autocorrect: false,
         enableSuggestions: !secret,
         keyboardType: keyboard,
+        onChanged: onChanged,
         decoration: InputDecoration(
           labelText: label,
           hintText: hint,
@@ -248,6 +345,9 @@ class _HostConnectionPageState extends ConsumerState<HostConnectionPage> {
                     },
                     _address,
                     keyboard: TextInputType.url,
+                    onChanged: kind == HostConnectionKind.relay
+                        ? _changeServer
+                        : null,
                     hint: kind == HostConnectionKind.ssh
                         ? '主机名或 IP'
                         : 'https://',
@@ -313,10 +413,50 @@ class _HostConnectionPageState extends ConsumerState<HostConnectionPage> {
                       onPressed: _busy ? null : _run,
                       icon: Icon(kind.icon),
                       label: Text(
-                        kind == HostConnectionKind.relay ? '登录并查找主机' : '连接主机',
+                        kind == HostConnectionKind.relay ? '用邮箱登录' : '连接主机',
                       ),
                     ),
                   ),
+                  if (kind == HostConnectionKind.relay) ...[
+                    if (_loadingProviders)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 16),
+                        child: LinearProgressIndicator(),
+                      ),
+                    if (_providerError)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('暂时无法获取其他登录方式'),
+                        trailing: TextButton(
+                          onPressed: _busy ? null : _loadProviders,
+                          child: const Text('重试'),
+                        ),
+                      ),
+                    if (_providers.isNotEmpty) ...[
+                      const SizedBox(height: 24),
+                      Text(
+                        '第三方登录',
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                      const SizedBox(height: 4),
+                      for (final provider in _providers)
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: const Icon(Icons.open_in_browser),
+                          title: Text('使用 ${provider.name} 登录'),
+                          onTap: _busy
+                              ? null
+                              : () => _authorize(provider, qr: false),
+                          trailing: IconButton(
+                            tooltip: '${provider.name} 扫码授权',
+                            onPressed: _busy
+                                ? null
+                                : () => _authorize(provider, qr: true),
+                            icon: const Icon(Icons.qr_code),
+                          ),
+                        ),
+                    ],
+                  ],
                 ],
                 if (_busy)
                   const Padding(

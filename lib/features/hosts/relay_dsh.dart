@@ -11,6 +11,28 @@ import 'package:http/http.dart' as http;
 import 'dsh_client.dart';
 import 'noise_ik.dart';
 
+const defaultRelayServer = 'https://dsh.r2049.cn';
+
+class RelayLoginProvider {
+  const RelayLoginProvider(this.id, this.name, this._qrPath);
+  final String id;
+  final String name;
+  final Uri _qrPath;
+}
+
+class RelayAuthorization {
+  const RelayAuthorization._(this._server, this._id, this.url, this.expiresAt);
+  final Uri _server;
+  final String _id;
+  final Uri url;
+  final DateTime expiresAt;
+}
+
+class _RelayHttpException extends DshException {
+  _RelayHttpException(this.status) : super('Remote 服务返回 HTTP $status。');
+  final int status;
+}
+
 class RelayDevice {
   const RelayDevice(this.id, this.name, this.platform);
   final String id;
@@ -40,101 +62,248 @@ class RelayDshClient {
   final http.Client _http;
   final FlutterSecureStorage _secrets;
 
-  Future<RelayAccount> login(
-    String address,
-    String email,
-    String password,
-  ) async {
-    final server = Uri.tryParse(address.trim());
+  Uri _server(String address) {
+    final value = address.trim();
+    final server = Uri.tryParse(value.isEmpty ? defaultRelayServer : value);
     if (server == null ||
         server.scheme != 'https' ||
         server.host.isEmpty ||
         server.userInfo.isNotEmpty ||
         server.hasQuery ||
-        server.hasFragment ||
-        email.trim().isEmpty ||
-        password.isEmpty) {
-      throw const DshException('请填写 DSH Remote 的 HTTPS 服务地址、邮箱和密码。');
+        server.hasFragment) {
+      throw const DshException('请输入 DSH Remote 的 HTTPS 服务地址。');
+    }
+    return server;
+  }
+
+  Future<List<RelayLoginProvider>> loginProviders(String address) async {
+    final server = _server(address);
+    try {
+      final body = await _request(server, '/api/v1/auth/oauth/providers');
+      if (body['items'] is! List) {
+        throw const DshException('服务器没有返回登录方式。');
+      }
+      final providers = <String, RelayLoginProvider>{};
+      for (final row in (body['items'] as List).whereType<Map>()) {
+        final id = row['id'];
+        final name = row['displayName'];
+        final qr = _authPath(row['qrStartUrl']);
+        if (id is String &&
+            RegExp(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$').hasMatch(id) &&
+            name is String &&
+            name.trim().isNotEmpty &&
+            qr != null) {
+          providers[id] = RelayLoginProvider(id, name.trim(), qr);
+        }
+      }
+      return providers.values.toList(growable: false);
+    } on _RelayHttpException catch (error) {
+      if (error.status != 404) rethrow;
+      final results = await Future.wait([
+        _legacyLogin(server, 'zhihu', '知乎', '/api/v1/auth/oauth/status'),
+        _legacyLogin(
+          server,
+          'github',
+          'GitHub',
+          '/api/v1/auth/oauth/github/status',
+        ),
+      ]);
+      return results.whereType<RelayLoginProvider>().toList(growable: false);
+    }
+  }
+
+  Future<RelayLoginProvider?> _legacyLogin(
+    Uri server,
+    String id,
+    String name,
+    String path,
+  ) async {
+    try {
+      final result = await _request(server, path);
+      return result['configured'] == true
+          ? RelayLoginProvider(
+              id,
+              name,
+              Uri(
+                path: '/api/v1/auth/oauth/qr/start',
+                queryParameters: {'provider': id},
+              ),
+            )
+          : null;
+    } on _RelayHttpException catch (error) {
+      if (error.status != 404) rethrow;
+      return null;
+    }
+  }
+
+  Future<RelayAuthorization> beginAuthorization(
+    String address,
+    RelayLoginProvider provider,
+  ) async {
+    final server = _server(address);
+    final result = await _request(
+      server,
+      provider._qrPath.path,
+      query: provider._qrPath.hasQuery
+          ? provider._qrPath.queryParameters
+          : null,
+      body: {},
+    );
+    final id = result['qrId'];
+    final expires = result['expiresIn'];
+    final scan = result['scanUrl'];
+    final url = scan is String && !RegExp(r'[\x00-\x20\x7f\\]').hasMatch(scan)
+        ? Uri.tryParse(scan)
+        : null;
+    final prefix = server.path.replaceFirst(RegExp(r'/+$'), '');
+    if (id is! String ||
+        !RegExp(r'^[A-Za-z0-9_-]{20,512}$').hasMatch(id) ||
+        expires is! int ||
+        expires < 1 ||
+        (result['provider'] != null && result['provider'] != provider.id) ||
+        url == null ||
+        url.scheme != 'https' ||
+        !url.hasAuthority ||
+        url.origin != server.origin ||
+        url.userInfo.isNotEmpty ||
+        !url.path.startsWith('$prefix/')) {
+      throw const DshException('授权会话格式有误，请重试。');
+    }
+    return RelayAuthorization._(
+      server,
+      id,
+      url,
+      DateTime.now().add(Duration(seconds: min(expires, 1800))),
+    );
+  }
+
+  Future<RelayAccount?> pollAuthorization(
+    RelayAuthorization authorization, {
+    required bool Function() active,
+  }) async {
+    if (!active()) return null;
+    if (!DateTime.now().isBefore(authorization.expiresAt)) {
+      throw const DshException('授权已过期，请重新开始。');
+    }
+    final server = authorization._server;
+    final result = await _request(
+      server,
+      '/api/v1/auth/oauth/qr/${authorization._id}',
+    );
+    if (!active() || result['status'] == 'pending') return null;
+    if (result['status'] == 'expired') {
+      throw const DshException('授权已过期，请重新开始。');
+    }
+    final token = result['token'];
+    if (result['status'] != 'complete' ||
+        token is! String ||
+        token.length < 16) {
+      throw const DshException('服务器没有返回有效的授权凭据。');
+    }
+    final profile = await _request(server, '/api/v1/auth/me', token: token);
+    final account = profile['account'];
+    if (!active()) return null;
+    if (account is! String || account.trim().isEmpty) {
+      throw const DshException('服务器没有返回账号信息。');
+    }
+    return _registerAndLoadHosts(server, account.trim(), token);
+  }
+
+  Future<RelayAccount> login(
+    String address,
+    String email,
+    String password,
+  ) async {
+    final server = _server(address);
+    if (email.trim().isEmpty || password.isEmpty) {
+      throw const DshException('请输入邮箱和密码。');
     }
     final login = await _request(
       server,
       '/api/v1/auth/login',
       body: {'email': email.trim(), 'password': password},
     );
-    if (login['token'] case final String accountToken) {
-      final key =
-          'dsh.relay.device.${dshBase64(utf8.encode('${server.toString()}|${email.trim().toLowerCase()}'))}';
-      final stored = await _secrets.read(key: key);
-      final identityData = stored == null ? null : jsonDecode(stored);
-      final device = identityData is Map
-          ? identityData['id'] as String
-          : dshRequestId(device: true);
-      final identity = identityData is Map
-          ? await X25519().newKeyPairFromSeed(
-              dshUnbase64(identityData['seed'] as String),
-            )
-          : await X25519().newKeyPair();
-      if (stored == null) {
-        await _secrets.write(
-          key: key,
-          value: jsonEncode({
-            'id': device,
-            'seed': dshBase64(await identity.extractPrivateKeyBytes()),
-          }),
-        );
-      }
-      final response = await _request(
-        server,
-        '/api/v1/devices/register',
-        token: accountToken,
-        body: {
-          'v': 1,
-          'device': {
-            'deviceId': device,
-            'role': 'client',
-            'name': 'Deeplink',
-            'platform': Platform.isAndroid
-                ? 'Android'
-                : Platform.operatingSystem,
-            'identityKey': dshBase64((await identity.extractPublicKey()).bytes),
-            'clientVersion': '0.1.0',
-          },
-        },
+    if (login['token'] case final String token when token.isNotEmpty) {
+      return _registerAndLoadHosts(server, email.trim(), token);
+    }
+    throw const DshException('DSH Remote 未返回有效的账号凭据。');
+  }
+
+  Future<RelayAccount> _registerAndLoadHosts(
+    Uri server,
+    String account,
+    String accountToken,
+  ) async {
+    final key =
+        'dsh.relay.device.${dshBase64(utf8.encode('$server|${account.toLowerCase()}'))}';
+    final stored = await _secrets.read(key: key);
+    final identityData = stored == null ? null : jsonDecode(stored);
+    final device = identityData is Map
+        ? identityData['id'] as String
+        : dshRequestId(device: true);
+    final identity = identityData is Map
+        ? await X25519().newKeyPairFromSeed(
+            dshUnbase64(identityData['seed'] as String),
+          )
+        : await X25519().newKeyPair();
+    if (stored == null) {
+      await _secrets.write(
+        key: key,
+        value: jsonEncode({
+          'id': device,
+          'seed': dshBase64(await identity.extractPrivateKeyBytes()),
+        }),
       );
-      if (response['accessToken'] case final String access) {
-        final hosts = <String, RelayDevice>{};
-        String? cursor;
-        for (var page = 0; page < 20; page++) {
-          final result = await _request(
-            server,
-            '/api/v1/devices',
-            token: access,
-            query: {'limit': '100', 'cursor': ?cursor},
-          );
-          if (result['items'] is! List) {
-            throw const DshException('Remote 服务没有返回设备列表。');
-          }
-          for (final row in result['items'] as List) {
-            if (row case {'role': 'host', 'deviceId': final String id}) {
-              hosts[id] = RelayDevice(
-                id,
-                row['name'] as String? ?? id,
-                row['platform'] as String? ?? '',
-              );
-            }
-          }
-          final next = result['nextCursor'];
-          if (next is! String || next.isEmpty || next == cursor) break;
-          cursor = next;
-        }
-        return RelayAccount._(
+    }
+    final response = await _request(
+      server,
+      '/api/v1/devices/register',
+      token: accountToken,
+      body: {
+        'v': 1,
+        'device': {
+          'deviceId': device,
+          'role': 'client',
+          'name': 'Deeplink',
+          'platform': Platform.isAndroid ? 'Android' : Platform.operatingSystem,
+          'identityKey': dshBase64((await identity.extractPublicKey()).bytes),
+          'clientVersion': '0.2.0',
+        },
+      },
+    );
+    if (response['accessToken'] case final String access) {
+      final hosts = <String, RelayDevice>{};
+      String? cursor;
+      for (var page = 0; page < 20; page++) {
+        final result = await _request(
           server,
-          access,
-          device,
-          identity,
-          hosts.values.toList(growable: false),
+          '/api/v1/devices',
+          token: access,
+          query: {'limit': '100', 'cursor': ?cursor},
         );
+        if (result['items'] is! List) {
+          throw const DshException('Remote 服务没有返回设备列表。');
+        }
+        for (final row in result['items'] as List) {
+          if (row case {'role': 'host', 'deviceId': final String id}) {
+            hosts[id] = RelayDevice(
+              id,
+              row['name'] as String? ?? id,
+              row['platform'] as String? ?? '',
+            );
+          }
+        }
+        final next = result['nextCursor'];
+        if (next is! String || next.isEmpty || next == cursor) break;
+        cursor = next;
       }
+      return RelayAccount._(
+        server,
+        access,
+        device,
+        identity,
+        hosts.values.toList(growable: false),
+      );
     }
     throw const DshException('DSH Remote 未返回有效的设备凭据。');
   }
@@ -214,7 +383,7 @@ class RelayDshClient {
           .then(http.Response.fromStream)
           .timeout(const Duration(seconds: 20));
       if (result.statusCode < 200 || result.statusCode >= 300) {
-        throw DshException('Remote 服务返回 HTTP ${result.statusCode}。');
+        throw _RelayHttpException(result.statusCode);
       }
       final json = jsonDecode(utf8.decode(result.bodyBytes));
       if (json is! Map) throw const DshException('Remote 服务返回了无效数据。');
@@ -223,6 +392,23 @@ class RelayDshClient {
       abort.complete();
     }
   }
+}
+
+Uri? _authPath(Object? value) {
+  if (value is! String ||
+      !value.startsWith('/api/v1/auth/') ||
+      RegExp(r'[\x00-\x20\x7f\\#]').hasMatch(value) ||
+      value
+          .split('?')
+          .first
+          .split('/')
+          .any(
+            (segment) =>
+                segment == '.' || segment == '..' || segment.contains('%'),
+          )) {
+    return null;
+  }
+  return Uri.tryParse(value);
 }
 
 Uri _endpoint(Uri server, String path) => server.replace(
@@ -262,7 +448,7 @@ class _RelayLink {
       'accessToken': _account._access,
       'protocols': [1],
       'capabilities': ['transport.relay', 'transport.relay.attach'],
-      'clientVersion': '0.1.0',
+      'clientVersion': '0.2.0',
     });
     final hello = await _until('hello.ack');
     if (hello['protocol'] != 1 ||

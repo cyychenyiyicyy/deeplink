@@ -15,19 +15,17 @@ class SettingsPage extends ConsumerWidget {
     BuildContext context,
     ModelEndpoint? endpoint, {
     bool existing = false,
-  }) => showDialog<void>(
-    context: context,
-    builder: (_) => _EndpointDialog(endpoint: endpoint, existing: existing),
+  }) => Navigator.of(context, rootNavigator: true).push<void>(
+    MaterialPageRoute(
+      builder: (_) => _EndpointPage(endpoint: endpoint, existing: existing),
+    ),
   );
 
   Future<void> _add(BuildContext context) async {
-    final selection = await showModalBottomSheet<({ModelEndpoint? endpoint})>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      showDragHandle: true,
-      builder: (_) => const _ProviderDirectory(),
-    );
+    final selection = await Navigator.of(context, rootNavigator: true)
+        .push<({ModelEndpoint? endpoint})>(
+          MaterialPageRoute(builder: (_) => const _ProviderDirectory()),
+        );
     if (context.mounted && selection != null) {
       await _edit(context, selection.endpoint);
     }
@@ -109,17 +107,25 @@ class _ProviderDirectory extends ConsumerStatefulWidget {
 class _ProviderDirectoryState extends ConsumerState<_ProviderDirectory> {
   String _search = '';
   bool _refreshing = false;
+  bool _offline = false;
 
-  Future<void> _refresh() async {
-    setState(() => _refreshing = true);
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_refresh());
+  }
+
+  Future<void> _refresh({bool force = false}) async {
+    setState(() {
+      _refreshing = true;
+      _offline = false;
+    });
     try {
-      await ref.read(modelCatalogProvider.notifier).refreshDirectory();
+      await ref
+          .read(modelCatalogProvider.notifier)
+          .refreshDirectory(force: force);
     } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('在线目录暂时不可用，可以继续使用内置目录。')));
-      }
+      if (mounted) setState(() => _offline = true);
     } finally {
       if (mounted) setState(() => _refreshing = false);
     }
@@ -128,90 +134,137 @@ class _ProviderDirectoryState extends ConsumerState<_ProviderDirectory> {
   @override
   Widget build(BuildContext context) {
     final catalog = ref.watch(modelCatalogProvider);
+    final data = catalog.value;
     final endpoints =
-        catalog.value?.endpoints ?? const <String, ModelEndpoint>{};
-    final visible = endpoints.values
+        (data?.isOnline == true || _offline ? data?.endpoints : null) ??
+        const <String, ModelEndpoint>{};
+    final visible =
+        endpoints.values
+            .where(
+              (entry) =>
+                  '${entry.name} ${entry.id}'.toLowerCase().contains(_search),
+            )
+            .toList()
+          ..sort(
+            (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+          );
+    final preferred = [for (final id in commonProviders) ?endpoints[id]];
+    final remaining = visible
         .where(
-          (entry) =>
-              '${entry.name} ${entry.id}'.toLowerCase().contains(_search),
+          (item) => _search.isNotEmpty || !commonProviders.contains(item.id),
         )
         .toList();
-    final preferred = [for (final id in commonProviders) ?endpoints[id]];
-    final sorted = _search.isEmpty ? preferred : visible;
-    return Padding(
-      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
-      child: SizedBox(
-        height: MediaQuery.sizeOf(context).height * .64,
-        child: Column(
-          children: [
-            ListTile(
-              title: Text(
-                '添加供应商',
-                style: Theme.of(context).textTheme.titleLarge,
-              ),
-              trailing: IconButton(
-                tooltip: '刷新在线目录',
-                onPressed: _refreshing || !catalog.hasValue ? null : _refresh,
-                icon: const Icon(Icons.refresh),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: TextField(
-                decoration: const InputDecoration(
-                  labelText: '搜索供应商',
-                  prefixIcon: Icon(Icons.search),
-                  border: OutlineInputBorder(),
+    ListTile providerTile(ModelEndpoint endpoint) => ListTile(
+      title: Text(endpoint.name),
+      subtitle: Text(Uri.tryParse(endpoint.baseUrl)?.host ?? endpoint.baseUrl),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: () =>
+          Navigator.of(context).pop((endpoint: endpoint as ModelEndpoint?)),
+    );
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('添加供应商'),
+        actions: [
+          IconButton(
+            tooltip: '刷新在线目录',
+            onPressed: _refreshing ? null : () => _refresh(force: true),
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        top: false,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 640),
+            child: CustomScrollView(
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              slivers: [
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
+                    child: TextField(
+                      decoration: _fieldStyle('搜索供应商')
+                          .copyWith(prefixIcon: const Icon(Icons.search)),
+                      onChanged: (text) =>
+                          setState(() => _search = text.trim().toLowerCase()),
+                    ),
+                  ),
                 ),
-                onChanged: (text) =>
-                    setState(() => _search = text.trim().toLowerCase()),
-              ),
-            ),
-            const SizedBox(height: 8),
-            if (_refreshing || catalog.isLoading)
-              const LinearProgressIndicator(),
-            ListTile(
-              leading: const Icon(Icons.link),
-              title: const Text('自定义 API'),
-              subtitle: const Text('填写地址，选择 OpenAI 或 Anthropic 协议'),
-              onTap: () =>
-                  Navigator.of(context).pop((endpoint: null as ModelEndpoint?)),
-            ),
-            Expanded(
-              child: ListView.builder(
-                itemCount: sorted.length,
-                itemBuilder: (context, index) {
-                  final endpoint = sorted[index];
-                  return ListTile(
-                    title: Text(endpoint.name),
-                    subtitle: Text(_protocolLabel(endpoint.protocol)),
-                    leading: const Icon(Icons.cloud_outlined),
+                if (_refreshing || catalog.isLoading)
+                  const SliverToBoxAdapter(child: LinearProgressIndicator()),
+                if (_offline)
+                  const SliverToBoxAdapter(
+                    child: ListTile(title: Text('在线目录暂时不可用，正在显示已加载的供应商。')),
+                  ),
+                SliverToBoxAdapter(
+                  child: ListTile(
+                    leading: const Icon(Icons.add_link),
+                    title: const Text('自定义 API'),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: () =>
                         Navigator.of(context)
-                            .pop((endpoint: endpoint as ModelEndpoint?)),
-                  );
-                },
-              ),
+                            .pop((endpoint: null as ModelEndpoint?)),
+                  ),
+                ),
+                if (_search.isEmpty && preferred.isNotEmpty) ...[
+                  SliverToBoxAdapter(
+                    child: ListTile(
+                      title: Text('常用供应商', style: theme.textTheme.titleSmall),
+                    ),
+                  ),
+                  SliverList.list(
+                    children: preferred.map(providerTile).toList(),
+                  ),
+                  SliverToBoxAdapter(
+                    child: ListTile(
+                      title: Text('更多供应商', style: theme.textTheme.titleSmall),
+                    ),
+                  ),
+                ],
+                if (_search.isNotEmpty && remaining.isEmpty && !_refreshing)
+                  const SliverToBoxAdapter(
+                    child: ListTile(title: Text('没有匹配的供应商')),
+                  ),
+                SliverList.builder(
+                  itemCount: remaining.length,
+                  itemBuilder: (context, index) =>
+                      providerTile(remaining[index]),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );
   }
 }
 
-class _EndpointDialog extends ConsumerStatefulWidget {
-  const _EndpointDialog({required this.endpoint, required this.existing});
+InputDecoration _fieldStyle(String label, {String? hint, String? helper}) =>
+    InputDecoration(
+      labelText: label,
+      hintText: hint,
+      helperText: helper,
+      helperMaxLines: 3,
+      filled: true,
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(14),
+        borderSide: BorderSide.none,
+      ),
+    );
+
+class _EndpointPage extends ConsumerStatefulWidget {
+  const _EndpointPage({required this.endpoint, required this.existing});
 
   final ModelEndpoint? endpoint;
   final bool existing;
 
   @override
-  ConsumerState<_EndpointDialog> createState() => _EndpointDialogState();
+  ConsumerState<_EndpointPage> createState() => _EndpointPageState();
 }
 
-class _EndpointDialogState extends ConsumerState<_EndpointDialog> {
+class _EndpointPageState extends ConsumerState<_EndpointPage> {
   late final _name = TextEditingController(text: widget.endpoint?.name);
   late final _url = TextEditingController(text: widget.endpoint?.baseUrl);
   late final _manual = TextEditingController(
@@ -221,6 +274,7 @@ class _EndpointDialogState extends ConsumerState<_EndpointDialog> {
   late ModelProtocol _protocol =
       widget.endpoint?.protocol ?? ModelProtocol.openai;
   bool _busy = false;
+  bool _advanced = false;
   String? _error;
 
   @override
@@ -284,96 +338,109 @@ class _EndpointDialogState extends ConsumerState<_EndpointDialog> {
       TextField(
         controller: _name,
         enabled: !_busy,
-        decoration: const InputDecoration(labelText: '供应商名称'),
+        decoration: _fieldStyle('供应商名称'),
       ),
       TextField(
         controller: _url,
         enabled: !_busy,
         keyboardType: TextInputType.url,
         autocorrect: false,
-        decoration: const InputDecoration(
-          labelText: 'API 地址',
-          hintText: 'https://example.com/v1',
-        ),
+        decoration: _fieldStyle('API 地址', hint: 'https://example.com/v1'),
       ),
-      DropdownMenu<ModelProtocol>(
-        initialSelection: _protocol,
-        enabled: !_busy,
-        label: const Text('协议'),
-        onSelected: (value) {
-          if (value != null) setState(() => _protocol = value);
-        },
-        dropdownMenuEntries: [
+      DropdownButtonFormField<ModelProtocol>(
+        initialValue: _protocol,
+        isExpanded: true,
+        decoration: _fieldStyle('协议'),
+        onChanged: _busy
+            ? null
+            : (value) {
+                if (value != null) setState(() => _protocol = value);
+              },
+        items: [
           for (final value in ModelProtocol.values)
-            DropdownMenuEntry(value: value, label: _protocolLabel(value)),
+            DropdownMenuItem(value: value, child: Text(_protocolLabel(value))),
         ],
       ),
       TextField(
         controller: _manual,
         enabled: !_busy,
         autocorrect: false,
-        decoration: const InputDecoration(
-          labelText: '模型 ID（可选）',
-          helperText: '自定义接口没有模型列表时填写',
-        ),
+        decoration: _fieldStyle('模型 ID（可选）', helper: '接口没有模型列表时填写'),
       ),
     ];
-    return AlertDialog(
-      scrollable: true,
-      title: Text(widget.endpoint?.name ?? '自定义 API'),
-      content: SizedBox(
-        width: 440,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            TextField(
-              controller: _key,
-              enabled: !_busy,
-              obscureText: true,
-              autocorrect: false,
-              enableSuggestions: false,
-              decoration: InputDecoration(
-                labelText: widget.existing ? '替换 API Key（可留空）' : 'API Key',
-                border: const OutlineInputBorder(),
-              ),
-              onSubmitted: _busy ? null : (_) => _save(),
-            ),
-            if (custom)
-              ...fields
-            else
-              ExpansionTile(
-                tilePadding: EdgeInsets.zero,
-                title: const Text('高级选项'),
-                children: fields,
-              ),
-            if (_busy) const LinearProgressIndicator(),
-            if (_error case final message?)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Text(
-                  message,
-                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.endpoint?.name ?? '自定义 API')),
+      body: SafeArea(
+        top: false,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 560),
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+              children: [
+                if (widget.endpoint case final endpoint?) ...[
+                  Text(endpoint.baseUrl, style: theme.textTheme.bodyMedium),
+                  const SizedBox(height: 16),
+                ],
+                TextField(
+                  controller: _key,
+                  enabled: !_busy,
+                  obscureText: true,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  decoration: _fieldStyle(
+                    widget.existing ? '替换 API Key（可留空）' : 'API Key',
+                  ),
                 ),
-              ),
-          ],
+                const SizedBox(height: 12),
+                if (!custom)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: _busy
+                          ? null
+                          : () => setState(() => _advanced = !_advanced),
+                      icon: Icon(
+                        _advanced ? Icons.expand_less : Icons.expand_more,
+                      ),
+                      label: const Text('高级选项'),
+                    ),
+                  ),
+                if (custom || _advanced)
+                  for (final field in fields)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 14),
+                      child: field,
+                    ),
+                if (_error case final message?)
+                  Text(
+                    message,
+                    style: TextStyle(color: theme.colorScheme.error),
+                  ),
+                if (_busy) const LinearProgressIndicator(),
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    FilledButton(
+                      onPressed: _busy ? null : _save,
+                      child: const Text('连接并保存'),
+                    ),
+                    if (widget.existing)
+                      TextButton(
+                        onPressed: _busy ? null : () => _save(remove: true),
+                        child: const Text('移除供应商'),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
         ),
       ),
-      actions: [
-        if (widget.existing)
-          TextButton(
-            onPressed: _busy ? null : () => _save(remove: true),
-            child: const Text('移除'),
-          ),
-        TextButton(
-          onPressed: _busy ? null : () => Navigator.of(context).pop(),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: _busy ? null : _save,
-          child: const Text('连接并保存'),
-        ),
-      ],
     );
   }
 }

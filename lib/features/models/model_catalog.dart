@@ -23,10 +23,11 @@ const commonProviders = [
 ];
 
 class ModelCatalog {
-  const ModelCatalog(this.endpoints, this.models);
+  const ModelCatalog(this.endpoints, this.models, {this.isOnline = false});
 
   final Map<String, ModelEndpoint> endpoints;
   final Map<String, List<ModelOption>> models;
+  final bool isOnline;
 
   List<ModelOption> forEndpoint(ModelEndpoint endpoint) {
     final listed =
@@ -49,6 +50,9 @@ final modelCatalogProvider =
     );
 
 class ModelCatalogController extends AsyncNotifier<ModelCatalog> {
+  Future<void>? _refresh;
+  DateTime? _updatedAt;
+
   @override
   Future<ModelCatalog> build() async {
     final data = await Future.wait([
@@ -77,29 +81,68 @@ class ModelCatalogController extends AsyncNotifier<ModelCatalog> {
       }
     }
     endpoints['deepseek'] = ModelEndpoint.deepSeek;
+    endpoints['opencode-go'] = ModelEndpoint.openCodeGo;
     return ModelCatalog(endpoints, {
       for (final item in core.cast<Map>())
         item['id'] as String: _parseModels(item['models'] as List? ?? const []),
     });
   }
 
-  Future<void> refreshDirectory() async {
+  Future<void> refreshDirectory({bool force = false}) async {
+    if (!force &&
+        _updatedAt != null &&
+        DateTime.now().difference(_updatedAt!) < const Duration(minutes: 15)) {
+      return;
+    }
+    final pending = _refresh ??= _refreshDirectory();
+    try {
+      await pending;
+    } finally {
+      if (identical(_refresh, pending)) _refresh = null;
+    }
+  }
+
+  Future<void> _refreshDirectory() async {
     final current = await future;
     final client = ref.read(httpClientProvider);
-    final results = await Future.wait([
-      _download(client, Uri.https('models.dev', '/api.json')),
-      _download(
+    final models = _download(client, Uri.https('models.dev', '/api.json'));
+    final providers = _loadProviders(client);
+    final modelsJson = await models;
+    final providerRows = await providers;
+    final updated = await Isolate.run(
+      () => _mergeCatalog(current, modelsJson, providerRows),
+    );
+    if (ref.mounted) {
+      state = AsyncData(updated);
+      _updatedAt = DateTime.now();
+    }
+  }
+}
+
+Future<List<dynamic>?> _loadProviders(http.Client client) async {
+  final rows = <dynamic>[];
+  var page = 1;
+  while (true) {
+    final body = _decodeDirectory(
+      await _download(
         client,
         Uri.https('api.openmodels.run', '/api/providers', {
-          'page': '1',
+          'page': '$page',
           'limit': '100',
         }),
       ),
-    ]);
-    final updated = await Isolate.run(
-      () => _mergeCatalog(current, results[0], results[1]),
     );
-    if (ref.mounted) state = AsyncData(updated);
+    if (body == null || body['items'] is! List) return null;
+    final items = body['items'] as List;
+    final pagination = body['pagination'];
+    if (pagination is Map && pagination['page'] != page) return null;
+    rows.addAll(items);
+    final totalPages = pagination is Map ? pagination['total_pages'] : null;
+    if (items.isEmpty ||
+        (totalPages is int ? page >= totalPages : items.length < 100)) {
+      return rows;
+    }
+    if (++page > 1000) return null;
   }
 }
 
@@ -116,26 +159,23 @@ Future<String?> _download(http.Client client, Uri uri) async {
 ModelCatalog _mergeCatalog(
   ModelCatalog current,
   String? modelsJson,
-  String? providersJson,
+  List<dynamic>? providerRows,
 ) {
-  final endpoints = {...current.endpoints};
+  final endpoints = <String, ModelEndpoint>{};
   final models = {...current.models};
-  final providerBody = _decodeDirectory(providersJson);
   final modelsBody = _decodeDirectory(modelsJson);
-  if (providerBody == null && modelsBody == null) {
+  if (providerRows == null && modelsBody == null) {
     throw const FormatException('目录暂时不可用，仍可使用内置供应商。');
   }
-  if (providerBody case {'items': final List items}) {
-    for (final item in items) {
+  if (providerRows != null) {
+    for (final item in providerRows) {
       if (item case {
         'id': final String id,
         'name': final String name,
         'api_base_url': final String api,
         'compatibility': final String compat,
       }) {
-        if (!endpoints.containsKey(id) &&
-            _isProviderBase(api) &&
-            ['openai', 'anthropic'].contains(compat)) {
+        if (_isProviderBase(api) && ['openai', 'anthropic'].contains(compat)) {
           endpoints[id] = ModelEndpoint(
             id,
             name,
@@ -155,18 +195,25 @@ ModelCatalog _mergeCatalog(
       final package = item['npm'];
       final api = item['api'];
       final name = item['name'];
-      if (!endpoints.containsKey(id) &&
-          api is String &&
-          _isProviderBase(api) &&
-          name is String) {
+      if (!endpoints.containsKey(id) && name is String) {
         final protocol = switch (package) {
           '@ai-sdk/anthropic' => ModelProtocol.anthropic,
           '@ai-sdk/openai' ||
-          '@ai-sdk/openai-compatible' => ModelProtocol.openai,
+          '@ai-sdk/openai-compatible' ||
+          '@openrouter/ai-sdk-provider' => ModelProtocol.openai,
           _ => null,
         };
-        if (protocol != null) {
-          endpoints[id] = ModelEndpoint(id, name, api, protocol, catalogId: id);
+        final known = current.endpoints[id];
+        final address = api is String && api.isNotEmpty ? api : known?.baseUrl;
+        final compatible = protocol ?? known?.protocol;
+        if (compatible != null && address != null && _isProviderBase(address)) {
+          endpoints[id] = ModelEndpoint(
+            id,
+            name,
+            address,
+            compatible,
+            catalogId: id,
+          );
         }
       }
       final raw = item['models'];
@@ -175,8 +222,16 @@ ModelCatalog _mergeCatalog(
       }
     }
   }
-  endpoints['deepseek'] = ModelEndpoint.deepSeek;
-  return ModelCatalog(endpoints, models);
+  if (endpoints.isEmpty) {
+    throw const FormatException('在线目录没有返回兼容的供应商。');
+  }
+  if (endpoints.containsKey('deepseek')) {
+    endpoints['deepseek'] = ModelEndpoint.deepSeek;
+  }
+  if (endpoints.containsKey('opencode-go')) {
+    endpoints['opencode-go'] = ModelEndpoint.openCodeGo;
+  }
+  return ModelCatalog(endpoints, models, isOnline: true);
 }
 
 Map? _decodeDirectory(String? json) {

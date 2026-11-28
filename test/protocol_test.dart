@@ -9,6 +9,78 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  test('OpenCode Go loads all public chat models and routes by conversation', () async {
+    const go = ModelEndpoint(
+      'opencode-go',
+      'OpenCode Go',
+      'https://opencode.ai/zen/go/v1',
+      ModelProtocol.openai,
+      catalogId: 'opencode-go',
+    );
+    final sessions = <String>[];
+    final client = ModelApiClient(
+      MockClient((request) async {
+        if (request.method == 'GET') {
+          expect(request.url.path, '/inference/go/v1/models');
+          expect(request.headers['authorization'], isNull);
+          return http.Response(
+            jsonEncode({
+              'data': [
+                {'id': 'glm-test', 'name': 'GLM', 'type': 'chat'},
+                {
+                  'id': 'kimi-test',
+                  'type': 'chat',
+                  'limit': {'context': 200000},
+                  'capabilities': {
+                    'reasoning': {
+                      'effort': ['low', 'high'],
+                    },
+                  },
+                },
+                {'id': 'embedding', 'type': 'embedding'},
+                {'id': 'decision', 'type': 'decision'},
+              ],
+            }),
+            200,
+          );
+        }
+        expect(request.url.path, '/inference/go/openai/v1/chat/completions');
+        expect(request.headers['user-agent'], startsWith('Deeplink/'));
+        expect(request.headers['authorization'], 'Bearer example-key');
+        sessions.add(request.headers['x-opencode-session']!);
+        return http.Response(
+          'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+          200,
+          headers: {'content-type': 'text/event-stream'},
+        );
+      }),
+    );
+    final models = await client.listModels('example-key', endpoint: go);
+    expect(models.map((model) => model.id), ['glm-test', 'kimi-test']);
+    expect(models.last.contextSize, 200000);
+    expect(models.last.efforts, [
+      ThinkingEffort.none,
+      ThinkingEffort.low,
+      ThinkingEffort.high,
+    ]);
+    for (final id in ['conversation-a', 'conversation-a', 'conversation-b']) {
+      await client
+          .streamReply(
+            key: 'example-key',
+            endpoint: go,
+            modelId: models.first.id,
+            sessionId: id,
+            effort: ThinkingEffort.none,
+            messages: const [
+              ChatMessage(role: MessageRole.user, text: 'Hello'),
+            ],
+            abort: Completer<void>().future,
+          )
+          .drain<void>();
+    }
+    expect(sessions, ['conversation-a', 'conversation-a', 'conversation-b']);
+  });
+
   test(
     'Anthropic-compatible APIs retain the configured path and stream thinking',
     () async {

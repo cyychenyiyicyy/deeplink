@@ -78,6 +78,23 @@ class ModelEndpoint {
     catalogId: 'deepseek',
   );
 
+  static const openCodeGo = ModelEndpoint(
+    'opencode-go',
+    'OpenCode Go',
+    'https://opencode.ai/inference/go/openai/v1',
+    ModelProtocol.openai,
+    catalogId: 'opencode-go',
+  );
+
+  bool get isOpenCodeGo {
+    final uri = Uri.tryParse(baseUrl.trim());
+    if (uri == null || uri.scheme != 'https' || uri.host != 'opencode.ai') {
+      return false;
+    }
+    return uri.path.startsWith('/zen/go/') ||
+        uri.path.startsWith('/inference/go/');
+  }
+
   Uri url(String resource) {
     final base = Uri.tryParse(baseUrl.trim());
     if (base == null ||
@@ -89,6 +106,11 @@ class ModelEndpoint {
       throw const FormatException('请输入完整的 HTTP 或 HTTPS API 地址。');
     }
     var path = base.path.replaceFirst(RegExp(r'/+$'), '');
+    if (isOpenCodeGo &&
+        protocol == ModelProtocol.openai &&
+        (path == '/zen/go/v1' || path == '/zen/go/v1/chat/completions')) {
+      path = '/inference/go/openai/v1';
+    }
     final endpoint = protocol == ModelProtocol.anthropic
         ? 'messages'
         : 'chat/completions';

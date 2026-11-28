@@ -36,6 +36,11 @@ class DeeplinkApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     ThemeData theme(Brightness brightness) => ThemeData(
+      expansionTileTheme: const ExpansionTileThemeData(
+        shape: Border(),
+        collapsedShape: Border(),
+      ),
+      tabBarTheme: const TabBarThemeData(dividerColor: Colors.transparent),
       colorScheme: ColorScheme.fromSeed(
         seedColor: const Color(0xFF5459A4),
         brightness: brightness,
@@ -84,6 +89,9 @@ class _AppShell extends StatelessWidget {
                     children: [
                       SafeArea(
                         child: NavigationRail(
+                          backgroundColor: Theme.of(context)
+                              .colorScheme
+                              .surfaceContainerLow,
                           leading: Padding(
                             padding: const EdgeInsets.symmetric(vertical: 8),
                             child: Tooltip(
@@ -108,7 +116,7 @@ class _AppShell extends StatelessWidget {
                           ],
                         ),
                       ),
-                      const VerticalDivider(width: 1),
+                      const SizedBox(width: 8),
                       Expanded(child: child),
                     ],
                   )

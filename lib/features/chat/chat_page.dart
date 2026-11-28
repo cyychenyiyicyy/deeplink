@@ -40,7 +40,7 @@ class ChatPage extends ConsumerWidget {
                           onNew: controller.newSession,
                         ),
                       ),
-                      const VerticalDivider(width: 1),
+                      const SizedBox(width: 12),
                     ],
                     Expanded(
                       child: Column(

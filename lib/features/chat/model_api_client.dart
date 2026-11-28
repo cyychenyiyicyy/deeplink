@@ -35,14 +35,16 @@ class ModelApiClient {
     List<ModelOption> catalog = const [],
   }) async {
     final abort = Completer<void>();
-    final request =
-        http.AbortableRequest(
-            'GET',
-            endpoint.url('models'),
-            abortTrigger: abort.future,
-          )
-          ..followRedirects = false
-          ..headers.addAll(_authorization(endpoint, key));
+    final request = http.AbortableRequest(
+      'GET',
+      endpoint.isOpenCodeGo
+          ? Uri.https('opencode.ai', '/inference/go/v1/models')
+          : endpoint.url('models'),
+      abortTrigger: abort.future,
+    )..followRedirects = false;
+    if (!endpoint.isOpenCodeGo) {
+      request.headers.addAll(_authorization(endpoint, key));
+    }
     final String body;
     try {
       final response = await _http.send(request).timeout(_connectTimeout);
@@ -59,10 +61,24 @@ class ModelApiClient {
     final models = <String, ModelOption>{};
     for (final entry in decoded['data'] as List) {
       if (entry is! Map<String, dynamic> || entry['id'] is! String) continue;
+      if (endpoint.isOpenCodeGo &&
+          entry['type'] is String &&
+          entry['type'] != 'chat') {
+        continue;
+      }
       final id = entry['id'] as String;
       final name = entry['name'] ?? entry['display_name'];
       final effort = entry['effort'];
-      final levels = effort is Map ? effort['supported_levels'] : null;
+      final capabilities = entry['capabilities'];
+      final reasoning = capabilities is Map ? capabilities['reasoning'] : null;
+      final levels = reasoning is Map
+          ? reasoning['effort']
+          : effort is Map
+          ? effort['supported_levels']
+          : null;
+      final limits = entry['limit'];
+      final context =
+          entry['context_window'] ?? (limits is Map ? limits['context'] : null);
       models[id] = ModelOption(
         id,
         name is String && name.isNotEmpty ? name : metadata[id]?.name ?? id,
@@ -73,9 +89,7 @@ class ModelApiClient {
                 for (final value in ThinkingEffort.values.skip(1))
                   if (levels.contains(value.name)) value,
               ],
-        contextSize: entry['context_window'] is int
-            ? entry['context_window'] as int
-            : metadata[id]?.contextSize,
+        contextSize: context is int ? context : metadata[id]?.contextSize,
       );
     }
     if (models.isEmpty) throw const ChatApiException('该 API Key 未返回可用模型。');
@@ -89,9 +103,13 @@ class ModelApiClient {
     required List<ChatMessage> messages,
     required Future<void> abort,
     ModelEndpoint endpoint = ModelEndpoint.deepSeek,
+    String? sessionId,
   }) async* {
     final anthropic = endpoint.protocol == ModelProtocol.anthropic;
     final deepseek = endpoint.id == 'deepseek';
+    if (endpoint.isOpenCodeGo && (sessionId == null || sessionId.isEmpty)) {
+      throw const ChatApiException('无法获取 OpenCode Go 会话标识。');
+    }
     final request =
         http.AbortableRequest(
             'POST',
@@ -103,6 +121,10 @@ class ModelApiClient {
             ..._authorization(endpoint, key),
             'Content-Type': 'application/json; charset=utf-8',
             'Accept': 'text/event-stream',
+            if (endpoint.isOpenCodeGo) ...{
+              'User-Agent': 'Deeplink/0.2',
+              'x-opencode-session': sessionId!,
+            },
           })
           ..body = jsonEncode({
             'model': modelId,

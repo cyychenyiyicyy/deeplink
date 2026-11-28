@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -49,7 +51,7 @@ class _ModelControls extends ConsumerWidget {
               trailing: const Icon(Icons.chevron_right),
               onTap: enabled ? () => Navigator.of(context).pop(true) : null,
             ),
-            const Divider(indent: 12, endIndent: 12),
+            const SizedBox(height: 8),
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 5, 12, 0),
               child: Row(
@@ -122,6 +124,20 @@ class ModelPickerPage extends ConsumerStatefulWidget {
 class _ModelPickerPageState extends ConsumerState<ModelPickerPage> {
   String _search = '';
   String? _provider;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_refreshGo());
+  }
+
+  Future<void> _refreshGo() async {
+    try {
+      await ref.read(chatProvider.notifier).refreshOpenCodeGoModels();
+    } catch (_) {
+      // The saved list remains usable when the public directory is unavailable.
+    }
+  }
 
   @override
   Widget build(BuildContext context) {

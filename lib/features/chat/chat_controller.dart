@@ -184,7 +184,7 @@ class ChatController extends AsyncNotifier<ChatState> {
     final catalog = await ref.read(modelCatalogProvider.future);
     final known = catalog.forEndpoint(endpoint);
     List<ModelOption> models;
-    var verified = true;
+    var verified = !endpoint.isOpenCodeGo;
     try {
       models = await client.listModels(key, endpoint: endpoint, catalog: known);
     } on ChatApiException catch (error) {
@@ -216,6 +216,33 @@ class ChatController extends AsyncNotifier<ChatState> {
 
   Future<void> removeProvider(String id) =>
       _saveAccounts({..._accounts}..remove(id));
+
+  Future<void> refreshOpenCodeGoModels() async {
+    final account = _accounts[ModelEndpoint.openCodeGo.id];
+    if (account == null || !account.connection.endpoint.isOpenCodeGo) return;
+    final endpoint = account.connection.endpoint;
+    final models = await ref
+        .read(modelApiClientProvider)
+        .listModels(
+          account.key,
+          endpoint: endpoint,
+          catalog: account.connection.models,
+        );
+    if (!ref.mounted || _accounts[endpoint.id] != account) return;
+    final manual = endpoint.manualModel;
+    _accounts = {
+      ..._accounts,
+      endpoint.id: (
+        connection: ModelConnection(endpoint, [
+          ...models,
+          if (manual.isNotEmpty && !models.any((model) => model.id == manual))
+            ModelOption(manual, manual, const [ThinkingEffort.none]),
+        ]),
+        key: account.key,
+      ),
+    };
+    state = AsyncData(state.requireValue.copyWith(connections: _connections));
+  }
 
   Future<void> _saveAccounts(
     Map<String, ({ModelConnection connection, String key})> accounts,
@@ -292,6 +319,7 @@ class ChatController extends AsyncNotifier<ChatState> {
         await for (final delta in client.streamReply(
           key: account.key,
           endpoint: account.connection.endpoint,
+          sessionId: session.id,
           modelId: session.modelId,
           effort: effort,
           messages: _context(requestMessages),
