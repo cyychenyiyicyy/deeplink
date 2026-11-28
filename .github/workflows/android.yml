@@ -64,6 +64,7 @@ jobs:
 
       - name: Build and verify signed Android APK
         if: env.SIGNED_BUILD == 'true'
+        shell: bash
         env:
           DEEPLINK_ANDROID_KEYSTORE_BASE64: ${{ secrets.DEEPLINK_ANDROID_KEYSTORE_BASE64 }}
           DEEPLINK_ANDROID_STORE_PASSWORD: ${{ secrets.DEEPLINK_ANDROID_STORE_PASSWORD }}
@@ -78,10 +79,18 @@ jobs:
           flutter build apk --release --no-pub
           apk=build/app/outputs/flutter-apk/app-release.apk
           apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
-          test -x "$apksigner"
-          certificate=$("$apksigner" verify --print-certs "$apk" | awk -F ': ' '/Signer #1 certificate SHA-256 digest/ { print $2 }')
-          expected=$(tr -d '\r\n' < android/signing-certificate.sha256)
-          test "$certificate" = "$expected"
+          if [[ ! -x "$apksigner" ]]; then
+            echo '::error::Android SDK apksigner was not found'
+            exit 1
+          fi
+          certificate_report=$("$apksigner" verify --print-certs "$apk")
+          printf '%s\n' "$certificate_report"
+          certificate=$(printf '%s\n' "$certificate_report" | awk '/[Cc]ertificate SHA-256 digest:/ { print tolower($NF) }' | sort -u)
+          expected=$(tr -d '[:space:]' < android/signing-certificate.sha256)
+          if [[ "$certificate" != "$expected" ]]; then
+            echo '::error::The APK signer certificate does not match the pinned Deeplink certificate'
+            exit 1
+          fi
           mkdir -p build/distribution
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             name="Deeplink-$GITHUB_REF_NAME-android.apk"
