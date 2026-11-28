@@ -9,8 +9,11 @@ import '../chat/model_api_client.dart';
 import '../models/model_catalog.dart';
 import '../search/search_widgets.dart';
 import '../hosts/host_cache_page.dart';
+import '../../data/notification_settings.dart';
 import '../../data/ui_settings.dart';
+import '../../platform/app_notifications.dart';
 import '../../ui/deeplink_ui.dart';
+import '../hosts/host_controller.dart';
 
 class SettingsPage extends ConsumerWidget {
   const SettingsPage({super.key});
@@ -106,6 +109,8 @@ class SettingsPage extends ConsumerWidget {
                 ),
               ),
             ],
+            const Divider(height: 24),
+            const _NotificationTiles(),
           ],
         ),
       ),
@@ -115,6 +120,126 @@ class SettingsPage extends ConsumerWidget {
 
 String _protocolLabel(ModelProtocol protocol) =>
     protocol == ModelProtocol.anthropic ? 'Anthropic 兼容' : 'OpenAI 兼容';
+
+/// 通知与后台：完成提醒、审批/提问提醒、前台服务保活、电池优化。
+class _NotificationTiles extends ConsumerStatefulWidget {
+  const _NotificationTiles();
+
+  @override
+  ConsumerState<_NotificationTiles> createState() => _NotificationTilesState();
+}
+
+class _NotificationTilesState extends ConsumerState<_NotificationTiles> {
+  bool? _ignoringBattery;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_readBattery());
+  }
+
+  Future<void> _readBattery() async {
+    final value = await AppNotifications.isIgnoringBatteryOptimizations();
+    if (mounted) setState(() => _ignoringBattery = value);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final settings =
+        ref.watch(notificationSettingsProvider).value ??
+        const NotificationSettings();
+    final prefs = ref.read(notificationSettingsProvider.notifier);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(0, 6, 0, 2),
+          child: Text('通知与后台', style: theme.textTheme.titleMedium),
+        ),
+        SwitchListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          secondary: const Icon(Icons.check_circle_outline),
+          title: const Text('一轮结束时提醒'),
+          subtitle: const Text('切到别的 App 也能知道这一轮跑完了'),
+          value: settings.finished,
+          onChanged: prefs.setFinished,
+        ),
+        SwitchListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          secondary: const Icon(Icons.verified_user_outlined),
+          title: const Text('审批与提问提醒'),
+          subtitle: const Text('主机等你确认或回答时发通知'),
+          value: settings.action,
+          onChanged: prefs.setAction,
+        ),
+        SwitchListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          secondary: const Icon(Icons.notifications_active_outlined),
+          title: const Text('后台保活'),
+          subtitle: const Text('常驻一条低优先级通知，减少后台被系统回收'),
+          value: settings.keepAlive,
+          onChanged: (value) async {
+            await prefs.setKeepAlive(value);
+            await ref.read(hostProvider.notifier).applyKeepAlive(value);
+          },
+        ),
+        ListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.battery_saver_outlined),
+          title: const Text('电池优化'),
+          subtitle: Text(
+            _ignoringBattery == null
+                ? '检查中…'
+                : _ignoringBattery!
+                ? '已忽略电池优化'
+                : '未忽略：后台可能被系统限制',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: _ignoringBattery == true
+                  ? scheme.onSurfaceVariant
+                  : scheme.error,
+            ),
+          ),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () async {
+            await AppNotifications.requestIgnoreBatteryOptimizations();
+            await Future<void>.delayed(const Duration(seconds: 1));
+            await _readBattery();
+          },
+        ),
+        ListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.notifications_outlined),
+          title: const Text('通知权限'),
+          subtitle: const Text('申请系统通知权限 / 打开通知设置'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () async {
+            final granted = await AppNotifications.requestPermission();
+            if (!context.mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(granted ? '通知已开启' : '还没拿到通知权限，可在系统设置里开'),
+                action: granted
+                    ? null
+                    : SnackBarAction(
+                        label: '去设置',
+                        onPressed: AppNotifications.openNotificationSettings,
+                      ),
+              ),
+            );
+          },
+        ),
+        const SizedBox(height: 8),
+      ],
+    );
+  }
+}
 
 /// 对话字号：三档往上加，默认标准（正文 15）。
 class _TextScaleTile extends ConsumerWidget {

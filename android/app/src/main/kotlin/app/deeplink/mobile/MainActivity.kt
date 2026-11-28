@@ -16,6 +16,7 @@ import kotlin.math.roundToInt
 class MainActivity : FlutterActivity() {
     private var pendingSave: Pair<File, MethodChannel.Result>? = null
     private val saveRequest = 7421
+    private var notifications: AppNotifications? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -32,6 +33,27 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        // Notification channels are created once per process; creating them again is a no-op.
+        NotificationChannels.ensure(this)
+        val notificationBridge = AppNotifications(this)
+        notifications = notificationBridge
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, AppNotifications.CHANNEL)
+            .setMethodCallHandler { call, result -> notificationBridge.onMethodCall(call, result) }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        notifications?.onRequestPermissionsResult(requestCode, grantResults)
+    }
+
+    override fun onDestroy() {
+        notifications?.dispose()
+        notifications = null
+        super.onDestroy()
     }
 
     private fun cacheFile(path: String?): File? {

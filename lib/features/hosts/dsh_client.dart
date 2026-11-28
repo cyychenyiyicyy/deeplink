@@ -56,6 +56,17 @@ class DshSession {
 
   bool get isSubagent => parent != null;
 
+  DshSession copyWith({bool? running, String? title}) => DshSession(
+    id: id,
+    title: title ?? this.title,
+    workspace: workspace,
+    parent: parent,
+    cwd: cwd,
+    running: running ?? this.running,
+    updatedAt: updatedAt,
+    blank: blank,
+  );
+
   Map<String, Object?> toCache() => {
     'sessionId': id,
     'title': title,

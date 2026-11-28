@@ -321,6 +321,7 @@ class DlCapsule extends StatelessWidget {
     super.key,
     required this.label,
     this.icon,
+    this.trailingIcon,
     this.selected = false,
     this.onTap,
     this.dense = false,
@@ -328,6 +329,7 @@ class DlCapsule extends StatelessWidget {
 
   final String label;
   final IconData? icon;
+  final IconData? trailingIcon;
   final bool selected;
   final VoidCallback? onTap;
   final bool dense;

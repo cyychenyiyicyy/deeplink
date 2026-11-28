@@ -21,12 +21,32 @@ class HostPage extends ConsumerStatefulWidget {
 }
 
 class _HostPageState extends ConsumerState<HostPage> {
+  Timer? _poll;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(ref.read(hostProvider.notifier).restoreLast());
     });
+    // 主机不会推会话状态，列表里的「运行中」靠这个定时刷新才不会一直是旧的。
+    _poll = Timer.periodic(const Duration(seconds: 15), (_) {
+      if (!mounted) return;
+      final host = ref.read(hostProvider);
+      if (host.connection == null ||
+          host.busy ||
+          host.reconnecting ||
+          host.connection!.cachedOnly) {
+        return;
+      }
+      unawaited(ref.read(hostProvider.notifier).refresh());
+    });
+  }
+
+  @override
+  void dispose() {
+    _poll?.cancel();
+    super.dispose();
   }
 
   Future<void> _choose(HostConnectionKind kind) async {

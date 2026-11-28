@@ -54,6 +54,28 @@ class DshDeliveredFile {
   final String description;
 }
 
+/// 一条排队中的消息（还没被这一轮消化）。
+class DshQueued {
+  const DshQueued(this.id, this.text, this.target);
+  final String id;
+  final String text;
+  final String target;
+
+  static DshQueued? parse(Object? value, String target) {
+    if (value is! Map) return null;
+    final id = value['id'];
+    if (id is! String || id.isEmpty) return null;
+    final content = value['content'];
+    final text = content is List
+        ? [
+            for (final part in content.whereType<Map>())
+              if (part['text'] is String) part['text'] as String,
+          ].join(' ')
+        : '';
+    return DshQueued(id, text.trim(), target);
+  }
+}
+
 /// 一条计划（todo）。
 class DshTodo {
   const DshTodo(this.text, this.done);
@@ -89,14 +111,39 @@ class DshTimeline {
   String? goal;
   bool planMode = false;
   List<DshTodo> todos = const [];
+
+  /// 排队中（还没进这一轮）的消息；顺序就是主机队列的顺序。
+  List<DshQueued> queued = const [];
+  List<DshQueued> _seededQueued = const [];
+
+  /// 每一轮的开始/结束时间（毫秒），用来算「工作了多久」。
+  final turnStarts = <String, int>{};
+  final turnEnds = <String, int>{};
+
   String? _attempt;
   String _turn = '';
+
+  /// 这一轮用了多久；没有开始/结束时间时返回 null。
+  Duration? turnDuration(String turn) {
+    final start = turnStarts[turn];
+    final end = turnEnds[turn];
+    if (start == null || end == null || end <= start) return null;
+    return Duration(milliseconds: end - start);
+  }
+
+  bool isTurnFinished(String turn) => turnEnds.containsKey(turn);
 
   Iterable<DshTimelineRow> get rows => _rows.values;
   int? get firstSequence => _journal.isEmpty ? null : _journal.firstKey();
   int get latestSequence => _journal.isEmpty ? 0 : _journal.lastKey()!;
 
-  void snapshot(List<dynamic> records, {required bool hasMore}) {
+  /// 快照里带 projections（主机折叠好的当前值），目标与待办优先从这里读。
+  void snapshot(
+    List<dynamic> records, {
+    required bool hasMore,
+    Object? projections,
+  }) {
+    _seedProjections(projections);
     final incoming = _journalEntries(records);
     if (!hasMore) {
       _journal.clear();
@@ -179,10 +226,65 @@ class DshTimeline {
     goal = null;
     planMode = false;
     todos = const [];
+    queued = _seededQueued;
+    turnStarts.clear();
+    turnEnds.clear();
     _attempt = null;
     _turn = '';
     for (final frame in _journal.values) {
       _reduce(frame);
+    }
+  }
+
+  /// gent/inbox/spliced：排队消息插入/移除。
+  void _spliceQueue(Map data) {
+    final target = '${data['target'] ?? 'next-turn'}';
+    final start = data['start'] is int ? data['start'] as int : 0;
+    final removed = data['removedCount'] is int
+        ? data['removedCount'] as int
+        : 0;
+    final list = [...queued];
+    if (removed > 0 && list.isNotEmpty) {
+      final from = start.clamp(0, list.length);
+      final to = (start + removed).clamp(from, list.length);
+      list.removeRange(from, to);
+    }
+    final inserted = data['inserted'];
+    if (inserted is List) {
+      final at = start.clamp(0, list.length);
+      final items = [for (final item in inserted) DshQueued.parse(item, target)]
+          .nonNulls;
+      list.insertAll(at, items);
+    }
+    queued = list;
+  }
+
+  void _seedProjections(Object? raw) {
+    if (raw is! Map) return;
+    final values = raw['values'];
+    if (values is! Map) return;
+    final seededGoal = _goalText({'goal': values['goal']});
+    if (seededGoal != null) goal = seededGoal;
+    final todosRaw = values['todos'];
+    if (todosRaw is List) {
+      todos = todosRaw.map(DshTodo.parse).nonNulls.toList(growable: false);
+    }
+    final inbox = values['inbox'];
+    if (inbox is Map) {
+      _seededQueued = [];
+      for (final target in const ['next-turn', 'next-step']) {
+        final list = inbox[target];
+        if (list is! List) continue;
+        for (final item in list) {
+          final queuedItem = DshQueued.parse(item, target);
+          if (queuedItem != null) _seededQueued.add(queuedItem);
+        }
+      }
+      queued = _seededQueued;
+    }
+    final plan = values['plan'];
+    if (plan is Map && plan['active'] is bool) {
+      planMode = plan['active'] as bool;
     }
   }
 
@@ -197,8 +299,10 @@ class DshTimeline {
       case 'turn/start':
         _turn = turn;
         running = true;
+        if (event['time'] case final int time) turnStarts[turn] = time;
       case 'turn/end':
         running = false;
+        if (event['time'] case final int time) turnEnds[turn] = time;
         for (final entry in _rows.entries.toList()) {
           if (entry.value.turn != turn) continue;
           if (entry.value.kind == DshRowKind.delivery) {
@@ -300,6 +404,8 @@ class DshTimeline {
           step: step,
           fallback: '$seq',
         );
+      case 'agent/inbox/spliced':
+        _spliceQueue(data);
       case 'goal/change':
         goal = _goalText(data);
       case 'plan/mode':
@@ -627,9 +733,15 @@ String? _goalText(Map data) {
     return text.isEmpty ? null : text;
   }
   if (raw is Map) {
+    // `goal/change` 带 {goal:{objective,...}}；projections 里是 {goal:{goal:{objective}}}。
     final text =
-        raw['text'] ?? raw['title'] ?? raw['description'] ?? raw['goal'];
+        raw['objective'] ??
+        raw['text'] ??
+        raw['title'] ??
+        raw['description'] ??
+        raw['goal'];
     if (text is String && text.trim().isNotEmpty) return text.trim();
+    return null;
   }
   return null;
 }

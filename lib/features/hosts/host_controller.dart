@@ -4,8 +4,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../data/app_services.dart';
+import '../../data/notification_settings.dart';
+import '../../platform/app_notifications.dart';
 import 'dsh_client.dart';
 import 'host_cache.dart';
+import 'host_interactions.dart';
 
 class HostState {
   const HostState({
@@ -61,6 +64,13 @@ final hostProvider = NotifierProvider<HostController, HostState>(
 
 class HostController extends Notifier<HostState> with WidgetsBindingObserver {
   int _generation = 0;
+  DshHostInteractions? _interactions;
+  StreamSubscription<HostApproval>? _approvalSub;
+  StreamSubscription<HostQuestionRequest>? _questionSub;
+  Set<String> _runningIds = const {};
+  int _workingCount = -1;
+  bool _inForeground = true;
+  bool _keepAliveOn = false;
   bool _restoreStarted = false;
   Timer? _gatewayCheck;
 
@@ -78,11 +88,115 @@ class HostController extends Notifier<HostState> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final host = this.state;
+    _inForeground = state == AppLifecycleState.resumed;
     if (state == AppLifecycleState.resumed && host.connection != null) {
       if (host.error != null || host.connection!.cachedOnly) {
         unawaited(reconnect());
       } else {
         unawaited(refresh(recover: true));
+      }
+    }
+    unawaited(_syncNotifications());
+  }
+
+  // ── 通知：正在工作 / 完成 / 审批与提问 ──────────────────────────────────
+
+  void _bindInteractions(DshHostConnection connection) {
+    _disposeInteractions();
+    final interactions = DshHostInteractions(connection)..start();
+    _interactions = interactions;
+    _approvalSub = interactions.approvals.stream.listen((approval) {
+      unawaited(
+        _notifyAction(
+          id: 'approval:${approval.eventId}',
+          sessionId: approval.sessionId,
+          title: '需要确认：${approval.toolName}',
+          body: approval.reason.isEmpty ? '主机在等你的允许' : approval.reason,
+        ),
+      );
+    });
+    _questionSub = interactions.questions.stream.listen((request) {
+      final first = request.questions.first.question;
+      unawaited(
+        _notifyAction(
+          id: 'question:${request.eventId}',
+          sessionId: request.sessionId,
+          title: '主机在问你',
+          body: first,
+        ),
+      );
+    });
+  }
+
+  void _disposeInteractions() {
+    unawaited(_approvalSub?.cancel());
+    unawaited(_questionSub?.cancel());
+    _approvalSub = null;
+    _questionSub = null;
+    _interactions?.dispose();
+    _interactions = null;
+  }
+
+  Future<void> _notifyAction({
+    required String id,
+    required String sessionId,
+    required String title,
+    required String body,
+  }) async {
+    var enabled = true;
+    try {
+      enabled = ref.read(notificationSettingsProvider).value?.action ?? true;
+    } catch (_) {}
+    if (!enabled) return;
+    // 已经在这条会话里、而且 App 在前台：页面里有内联卡片，不用再打扰。
+    final onScreen = _inForeground && state.activeId == sessionId;
+    if (onScreen) return;
+    await AppNotifications.showAction(id: id, title: title, body: body);
+  }
+
+  /// 运行中的会话数、刚结束的会话，同步到通知栏与保活通知。
+  Future<void> _syncNotifications() async {
+    final sessions = state.sessions.where((item) => !item.isSubagent);
+    final running = {
+      for (final session in sessions)
+        if (session.running) session.id,
+    };
+    final finishedNow = _runningIds.difference(running);
+    _runningIds = running;
+
+    var settings = const NotificationSettings();
+    try {
+      settings = ref.read(notificationSettingsProvider).value ?? settings;
+    } catch (_) {}
+
+    if (settings.keepAlive) {
+      final body = running.isEmpty
+          ? '已连接，随时可以继续对话'
+          : '${running.length} 个会话在运行';
+      if (_keepAliveOn) {
+        await AppNotifications.updateKeepAlive(body: body);
+      } else {
+        await AppNotifications.startKeepAlive(body: body);
+        _keepAliveOn = true;
+      }
+    }
+
+    if (running.isNotEmpty && _workingCount != running.length) {
+      _workingCount = running.length;
+      await AppNotifications.showWorking(running.length);
+    } else if (running.isEmpty && _workingCount > 0) {
+      _workingCount = 0;
+      await AppNotifications.clearWorking();
+    }
+
+    if (settings.finished && finishedNow.isNotEmpty && _inForeground == false) {
+      for (final id in finishedNow) {
+        final session = sessions.where((item) => item.id == id).firstOrNull;
+        if (session == null) continue;
+        await AppNotifications.showFinished(
+          title: session.title,
+          body: '这一轮已经结束',
+        );
       }
     }
   }
@@ -136,11 +250,13 @@ class HostController extends Notifier<HostState> with WidgetsBindingObserver {
       busy: true,
     );
     _observe(connection);
+    _bindInteractions(connection);
     try {
       final sessions = await client.listSessions(connection);
       if (!_current(generation)) return;
       state = state.copyWith(sessions: sessions);
       unawaited(_saveList(cache, connection, sessions));
+      unawaited(_syncNotifications());
     } catch (error) {
       if (_current(generation)) {
         state = state.copyWith(error: _describe(error));
@@ -168,6 +284,7 @@ class HostController extends Notifier<HostState> with WidgetsBindingObserver {
       if (!_current(generation)) return;
       state = state.copyWith(sessions: sessions);
       unawaited(_saveList(cache, connection, sessions));
+      unawaited(_syncNotifications());
     } catch (error) {
       if (!_current(generation)) return;
       state = state.copyWith(error: _describe(error));
@@ -208,6 +325,8 @@ class HostController extends Notifier<HostState> with WidgetsBindingObserver {
         }
         state = state.copyWith(connection: replacement, sessions: sessions);
         _observe(replacement);
+        _bindInteractions(replacement);
+        unawaited(_syncNotifications());
         unawaited(_close(old));
         unawaited(_saveList(cache, replacement, sessions));
         return;
@@ -239,6 +358,39 @@ class HostController extends Notifier<HostState> with WidgetsBindingObserver {
     );
   }
 
+  /// 会话页看到 turn/start、turn/end 时回报，列表上的「运行中」点才能实时。
+  void setRunning(String id, bool running) {
+    final index = state.sessions.indexWhere((item) => item.id == id);
+    if (index < 0) return;
+    final session = state.sessions[index];
+    if (session.running == running) return;
+    final sessions = [...state.sessions];
+    sessions[index] = session.copyWith(running: running);
+    state = state.copyWith(
+      sessions: sessions,
+      busy: state.busy,
+      reconnecting: state.reconnecting,
+      retry: state.retry,
+      error: state.error,
+    );
+    unawaited(_syncNotifications());
+  }
+
+  /// 设置页的「后台保活」开关。on 时起前台服务（会先要一次通知权限）。
+  Future<void> applyKeepAlive(bool enabled) async {
+    if (!enabled) {
+      _keepAliveOn = false;
+      await AppNotifications.stopKeepAlive();
+      return;
+    }
+    await AppNotifications.requestPermission();
+    final count = _runningIds.length;
+    _keepAliveOn = true;
+    await AppNotifications.startKeepAlive(
+      body: count == 0 ? '已连接，随时可以继续对话' : '$count 个会话在运行',
+    );
+  }
+
   /// 「新对话」：清空选中，会话页切到空态；真正建会话发生在第一条消息发出时。
   void startCompose() {
     state = state.copyWith(
@@ -252,6 +404,11 @@ class HostController extends Notifier<HostState> with WidgetsBindingObserver {
   }
 
   void disconnect() {
+    _disposeInteractions();
+    unawaited(AppNotifications.clearWorking());
+    unawaited(AppNotifications.stopKeepAlive());
+    _workingCount = -1;
+    _keepAliveOn = false;
     final connection = state.connection;
     _generation++;
     _gatewayCheck?.cancel();

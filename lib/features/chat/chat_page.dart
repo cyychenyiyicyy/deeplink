@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../ui/deeplink_ui.dart';
 import '../models/model_picker_page.dart';
 import '../messages/message_content.dart';
 import '../search/search_widgets.dart';
@@ -362,32 +363,23 @@ class _ChatConversationState extends ConsumerState<_ChatConversation> {
                               runSpacing: 2,
                               crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
-                                ActionChip(
-                                  tooltip: '模型和思考强度',
-                                  label: Text(
-                                    selectedModel?.name ?? session.modelId,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                  avatar: const Icon(
-                                    Icons.expand_more,
-                                    size: 16,
-                                  ),
-                                  onPressed: generating
+                                DlCapsule(
+                                  dense: true,
+                                  icon: Icons.auto_awesome_outlined,
+                                  trailingIcon: Icons.expand_more,
+                                  label: selectedModel?.name ?? session.modelId,
+                                  onTap: generating
                                       ? null
                                       : () => showModelControls(context),
                                 ),
-                                FilterChip(
-                                  avatar: const Icon(
-                                    Icons.travel_explore,
-                                    size: 16,
-                                  ),
-                                  label: const Text('联网'),
-                                  tooltip: '允许模型在需要时搜索',
+                                DlCapsule(
+                                  dense: true,
+                                  icon: Icons.travel_explore,
+                                  label: '联网',
                                   selected: session.searchEnabled,
-                                  onSelected: generating
+                                  onTap: generating
                                       ? null
-                                      : (_) => controller.toggleWebSearch(),
+                                      : controller.toggleWebSearch,
                                 ),
                               ],
                             ),

@@ -13,7 +13,7 @@ import 'host_controller.dart';
 import 'host_tools_page.dart';
 import 'host_interactions.dart';
 import 'host_ui.dart';
-import 'interaction_sheets.dart';
+import 'interaction_panel.dart';
 import 'session_control_sheets.dart';
 import 'session_controls.dart';
 import 'workspace_files.dart';
@@ -30,6 +30,7 @@ class DshConversationPage extends ConsumerStatefulWidget {
     this.onSessions,
     this.embedded = false,
     this.onCreated,
+    this.readOnly = false,
   });
 
   final DshHostConnection connection;
@@ -39,6 +40,9 @@ class DshConversationPage extends ConsumerStatefulWidget {
 
   /// 会话建好后回调（宿主控制器据此选中并刷新列表）。
   final ValueChanged<DshSession>? onCreated;
+
+  /// 子智能体的会话只读：不给它发消息。
+  final bool readOnly;
 
   @override
   ConsumerState<DshConversationPage> createState() =>
@@ -58,7 +62,7 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
   final _pendingQuestions = <HostQuestionRequest>[];
   StreamSubscription<HostApproval>? _approvalSub;
   StreamSubscription<HostQuestionRequest>? _questionSub;
-  bool _showingInteraction = false;
+  final _hiddenIds = <String>{};
   Timer? _cacheWrite;
   StreamSubscription<Object?>? _subscription;
   Timer? _snapshotTimeout;
@@ -72,6 +76,8 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
   bool _cached = false;
   bool _changed = false;
 
+  bool _lastRunning = false;
+
   bool get _composing => widget.session == null;
   String get _entry => 'timeline:${widget.session?.id ?? 'new'}';
   bool get _running => _timeline.running;
@@ -83,7 +89,7 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
     _timeline.running = widget.session?.running ?? false;
     if (!widget.connection.cachedOnly) {
       unawaited(_controls.load().then((_) => _restoreControls()));
-      if (widget.session != null) _listenInteractions();
+      if (widget.session != null && !widget.readOnly) _listenInteractions();
     }
     unawaited(_start());
   }
@@ -100,7 +106,6 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
       }
       _pendingApprovals.add(approval);
       setState(() {});
-      unawaited(_pumpInteractions());
     });
     _questionSub = _interactions.questions.stream.listen((request) {
       if (!mounted) return;
@@ -112,53 +117,43 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
       }
       _pendingQuestions.add(request);
       setState(() {});
-      unawaited(_pumpInteractions());
     });
   }
 
-  /// 一条一条地弹；关掉不答就留在队列里，由输入框上方的条子提示。
-  Future<void> _pumpInteractions() async {
-    if (_showingInteraction || !mounted) return;
-    if (_pendingApprovals.isEmpty && _pendingQuestions.isEmpty) return;
-    _showingInteraction = true;
+  /// 审批 / 提问都显示在会话页内部（输入框上方），不占全屏。
+  Future<void> _answerApproval(bool allow) async {
+    final approval = _pendingApprovals.firstOrNull;
+    if (approval == null) return;
+    setState(() => _pendingApprovals.remove(approval));
     try {
-      if (_pendingApprovals.isNotEmpty) {
-        final approval = _pendingApprovals.first;
-        final allow = await showApprovalSheet(context, approval);
-        if (!mounted) return;
-        if (allow != null) {
-          _pendingApprovals.remove(approval);
-          setState(() {});
-          try {
-            await _interactions.answerApproval(approval, allow: allow);
-          } catch (error) {
-            if (mounted) showHostError(context, error);
-          }
-        }
-      } else {
-        final request = _pendingQuestions.first;
-        final answers = await showQuestionSheet(context, request);
-        if (!mounted) return;
-        if (answers != null) {
-          _pendingQuestions.remove(request);
-          setState(() {});
-          try {
-            await _interactions.answerQuestions(request, answers);
-          } catch (error) {
-            if (mounted) showHostError(context, error);
-          }
-        }
-      }
-    } finally {
-      _showingInteraction = false;
-    }
-    if (mounted &&
-        (_pendingApprovals.isNotEmpty || _pendingQuestions.isNotEmpty)) {
-      await _pumpInteractions();
+      await _interactions.answerApproval(approval, allow: allow);
+    } catch (error) {
+      if (mounted) showHostError(context, error);
     }
   }
 
-  int get _waitingCount => _pendingApprovals.length + _pendingQuestions.length;
+  Future<void> _answerQuestions(List<HostAnswer> answers) async {
+    final request = _pendingQuestions.firstOrNull;
+    if (request == null) return;
+    setState(() => _pendingQuestions.remove(request));
+    try {
+      await _interactions.answerQuestions(request, answers);
+    } catch (error) {
+      if (mounted) showHostError(context, error);
+    }
+  }
+
+  HostApproval? get _nextApproval => _pendingApprovals
+      .where((item) => !_hiddenIds.contains(item.eventId))
+      .firstOrNull;
+
+  HostQuestionRequest? get _nextQuestion => _pendingQuestions
+      .where((item) => !_hiddenIds.contains(item.eventId))
+      .firstOrNull;
+
+  bool get _hasPending => _nextApproval != null || _nextQuestion != null;
+
+  int get _hiddenWaiting => _pendingApprovals.length + _pendingQuestions.length;
 
   /// 记住这台主机上一次用的权限模式，新会话直接沿用。
   Future<void> _restoreControls() async {
@@ -224,6 +219,103 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
     _follow();
   }
 
+  /// 这个会话派出去的子智能体；点进去只读看它们的对话。
+  Future<void> _showSubagents(BuildContext context) async {
+    final parent = widget.session;
+    if (parent == null) return;
+    final agents = ref
+        .read(hostProvider)
+        .sessions
+        .where((item) => item.isSubagent && item.parent == parent.id)
+        .toList(growable: false);
+    final picked = await showModalBottomSheet<DshSession>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (sheet) => SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+              child: Text('子智能体', style: Theme.of(sheet).textTheme.titleSmall),
+            ),
+            if (agents.isEmpty)
+              const Padding(
+                padding: EdgeInsets.all(16),
+                child: Text('这个会话没有派生子智能体。'),
+              )
+            else
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  children: [
+                    for (final agent in agents)
+                      ListTile(
+                        dense: true,
+                        leading: Icon(
+                          agent.running
+                              ? Icons.play_circle_outline
+                              : Icons.account_tree_outlined,
+                          size: 20,
+                        ),
+                        title: Text(
+                          agent.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: agent.running ? const Text('运行中') : null,
+                        trailing: const Icon(Icons.chevron_right, size: 18),
+                        onTap: () => Navigator.of(sheet).pop(agent),
+                      ),
+                  ],
+                ),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (picked == null || !context.mounted) return;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => DshConversationPage(
+          connection: widget.connection,
+          session: picked,
+          readOnly: true,
+        ),
+      ),
+    );
+  }
+
+  /// 撤回一条还在排队、没被这一轮消化的消息。
+  Future<void> _removeQueued(String itemId) async {
+    final session = widget.session;
+    if (session == null) return;
+    try {
+      await widget.connection.call('session/updateQueue', {
+        'request': {
+          'sessionId': session.id,
+          'itemId': itemId,
+          'action': {'kind': 'remove'},
+        },
+      });
+    } catch (error) {
+      if (mounted) showHostError(context, error);
+    }
+  }
+
+  /// 把「这一轮是否在跑」回报给宿主控制器，列表上的呼吸点才能实时。
+  void _syncRunning() {
+    final session = widget.session;
+    if (session == null || widget.embedded == false) return;
+    if (_timeline.running == _lastRunning) return;
+    _lastRunning = _timeline.running;
+    ref.read(hostProvider.notifier).setRunning(session.id, _lastRunning);
+  }
+
   void _follow() {
     final session = widget.session;
     if (session == null) return;
@@ -252,7 +344,11 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
               }) {
                 _snapshotTimeout?.cancel();
                 final data = frame as Map;
-                _timeline.snapshot(records, hasMore: data['hasMore'] == true);
+                _timeline.snapshot(
+                  records,
+                  hasMore: data['hasMore'] == true,
+                  projections: data['projections'],
+                );
                 _cached = false;
                 _loading = false;
                 _error = null;
@@ -264,6 +360,7 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
                 if (_timeline.running) _followBottom();
               }
             });
+            _syncRunning();
           },
           onError: (Object error) {
             if (!mounted || generation != _generation) return;
@@ -465,7 +562,6 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
         _error != null;
     final theme = Theme.of(context);
     final rows = _timeline.rows.toList();
-    final more = _timeline.hasMore && _timeline.firstSequence != null;
     return Scaffold(
       appBar: _bar(offline, rows.isNotEmpty),
       body: SafeArea(
@@ -514,8 +610,7 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
                   child: _composing && rows.isEmpty
                       ? _NewConversationHint(running: _sending)
                       : _Messages(
-                          rows: rows,
-                          more: more,
+                          timeline: _timeline,
                           paging: _paging,
                           offline: offline,
                           controller: _scroll,
@@ -524,31 +619,38 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
                           onOlder: _loadOlder,
                         ),
                 ),
-                if (_running && !offline && !_composing)
+                if (widget.readOnly)
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(
-                      DlSpace.gutter,
-                      0,
-                      DlSpace.md,
-                      4,
-                    ),
+                    padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
                     child: Row(
                       children: [
-                        const DlStatusDot(size: 6),
-                        const SizedBox(width: 6),
-                        Text(
-                          '主机正在生成…',
-                          style: Theme.of(context).textTheme.labelSmall
-                              ?.copyWith(
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .onSurfaceVariant,
-                              ),
+                        Icon(
+                          Icons.account_tree_outlined,
+                          size: 15,
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 7),
+                        Expanded(
+                          child: Text(
+                            '子智能体会话 · 只读，不能给它发消息',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
                         ),
                       ],
                     ),
                   ),
-                if (!offline && _waitingCount > 0 && !_showingInteraction)
+                if (!offline && !widget.readOnly)
+                  AnimatedBuilder(
+                    animation: _controls,
+                    builder: (context, _) => RemoteControlBar(
+                      controls: _controls,
+                      composing: _composing,
+                      enabled: !_sending,
+                    ),
+                  ),
+                if (!offline && _hiddenWaiting > 0 && !_hasPending)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
                     child: Material(
@@ -556,7 +658,7 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
                       borderRadius: DlShape.radiusSm,
                       child: InkWell(
                         borderRadius: DlShape.radiusSm,
-                        onTap: () => unawaited(_pumpInteractions()),
+                        onTap: () => setState(_hiddenIds.clear),
                         child: Padding(
                           padding: const EdgeInsets.fromLTRB(10, 7, 8, 7),
                           child: Row(
@@ -566,8 +668,8 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
                               Expanded(
                                 child: Text(
                                   _pendingQuestions.isNotEmpty
-                                      ? '主机在等你回答（$_waitingCount）'
-                                      : '有 $_waitingCount 项等待你确认',
+                                      ? '主机在等你回答（$_hiddenWaiting）'
+                                      : '有 $_hiddenWaiting 项等待你确认',
                                   style: theme.textTheme.labelMedium?.copyWith(
                                     color:
                                         theme.colorScheme.onSecondaryContainer,
@@ -585,6 +687,19 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
                       ),
                     ),
                   ),
+                if (!offline && _hasPending)
+                  InteractionPanel(
+                    approval: _nextApproval,
+                    question: _nextApproval == null ? _nextQuestion : null,
+                    onApproval: (allow) => unawaited(_answerApproval(allow)),
+                    onAnswer: (answers) => unawaited(_answerQuestions(answers)),
+                    onSkip: () => setState(() {
+                      final approval = _nextApproval;
+                      final question = _nextQuestion;
+                      if (approval != null) _hiddenIds.add(approval.eventId);
+                      if (question != null) _hiddenIds.add(question.eventId);
+                    }),
+                  ),
                 if (!offline &&
                     (_timeline.goal != null ||
                         _timeline.todos.isNotEmpty ||
@@ -594,28 +709,41 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
                     planMode: _timeline.planMode,
                     todos: _timeline.todos,
                   ),
-                if (!offline)
-                  AnimatedBuilder(
-                    animation: _controls,
-                    builder: (context, _) => RemoteControlBar(
-                      controls: _controls,
-                      composing: _composing,
-                      enabled: !_sending,
+                if (!offline && !widget.readOnly && _timeline.queued.isNotEmpty)
+                  _QueuedBar(
+                    items: _timeline.queued,
+                    onRemove: (id) => unawaited(_removeQueued(id)),
+                  ),
+                if (_running && !offline && !_composing)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 0, 12, 2),
+                    child: Row(
+                      children: [
+                        const DlStatusDot(size: 6),
+                        const SizedBox(width: 6),
+                        Text(
+                          '主机正在生成…',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                _Composer(
-                  controller: _draft,
-                  enabled: !offline,
-                  sending: _sending,
-                  running: _running && !_composing,
-                  mode: _mode,
-                  onModeChanged: (value) => setState(() => _mode = value),
-                  autofocus: _composing,
-                  placeholder: _composing ? '给主机发消息…' : '接着问…',
-                  onChanged: () => _queueCache(),
-                  onSend: () => unawaited(_send()),
-                  onStop: () => unawaited(_send(stop: true)),
-                ),
+                if (!widget.readOnly)
+                  _Composer(
+                    controller: _draft,
+                    enabled: !offline,
+                    sending: _sending,
+                    running: _running && !_composing,
+                    mode: _mode,
+                    onModeChanged: (value) => setState(() => _mode = value),
+                    autofocus: _composing,
+                    placeholder: _composing ? '给主机发消息…' : '接着问…',
+                    onChanged: () => _queueCache(),
+                    onSend: () => unawaited(_send()),
+                    onStop: () => unawaited(_send(stop: true)),
+                  ),
               ],
             ),
           ),
@@ -685,6 +813,12 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
         ],
       ),
       actions: [
+        if (!widget.readOnly && session != null)
+          _AppBarKey(
+            tooltip: '子智能体',
+            icon: Icons.account_tree_outlined,
+            onPressed: () => unawaited(_showSubagents(context)),
+          ),
         _AppBarKey(
           tooltip: '后台任务',
           icon: Icons.receipt_long_outlined,
@@ -892,6 +1026,85 @@ class _GoalPlanBarsState extends State<_GoalPlanBars> {
   }
 }
 
+/// 排队中的消息（还没被这一轮消化），可以逐条撤回。
+class _QueuedBar extends StatelessWidget {
+  const _QueuedBar({required this.items, required this.onRemove});
+
+  final List<DshQueued> items;
+  final ValueChanged<String> onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+      child: Container(
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerLow,
+          borderRadius: DlShape.radiusSm,
+        ),
+        padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.hourglass_empty, size: 13, color: scheme.primary),
+                const SizedBox(width: 6),
+                Text(
+                  '排队中 · ${items.length}',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 120),
+              child: ListView(
+                shrinkWrap: true,
+                padding: const EdgeInsets.only(top: 2),
+                children: [
+                  for (final item in items)
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            item.text.isEmpty ? '（附件消息）' : item.text,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurface,
+                            ),
+                          ),
+                        ),
+                        SizedBox.square(
+                          dimension: 28,
+                          child: IconButton(
+                            tooltip: '撤回',
+                            padding: EdgeInsets.zero,
+                            iconSize: 15,
+                            onPressed: () => onRemove(item.id),
+                            icon: Icon(
+                              Icons.close,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _Banner extends StatelessWidget {
   const _Banner({required this.text, this.trailing, this.error = false});
 
@@ -982,8 +1195,7 @@ class _NewConversationHint extends StatelessWidget {
 
 class _Messages extends StatelessWidget {
   const _Messages({
-    required this.rows,
-    required this.more,
+    required this.timeline,
     required this.paging,
     required this.offline,
     required this.controller,
@@ -992,8 +1204,7 @@ class _Messages extends StatelessWidget {
     required this.onOlder,
   });
 
-  final List<DshTimelineRow> rows;
-  final bool more;
+  final DshTimeline timeline;
   final bool paging;
   final bool offline;
   final ScrollController controller;
@@ -1026,19 +1237,57 @@ class _Messages extends StatelessWidget {
         .toList(growable: false);
   }
 
+  /// 把「已经结束的一轮」里的过程行（工具 / 上下文）折成一块，
+  /// 助手正文与用户消息保持原样。
+  static List<_Piece> _pieces(DshTimeline timeline) {
+    final pieces = <_Piece>[];
+    final buffer = <DshTimelineRow>[];
+    var bufferTurn = '';
+    void flush() {
+      if (buffer.isEmpty) return;
+      final rows = [...buffer];
+      buffer.clear();
+      final tools = rows.where((row) => row.kind == DshRowKind.tool).length;
+      if (timeline.isTurnFinished(bufferTurn)) {
+        pieces.add(
+          _FoldPiece(
+            turn: bufferTurn,
+            rows: rows,
+            duration: timeline.turnDuration(bufferTurn),
+            tools: tools,
+          ),
+        );
+      } else {
+        pieces.addAll(rows.map(_RowPiece.new));
+      }
+    }
+
+    for (final row in timeline.rows) {
+      if (row.kind == DshRowKind.delivery) continue;
+      if (row.kind == DshRowKind.tool || row.kind == DshRowKind.context) {
+        if (buffer.isNotEmpty && bufferTurn != row.turn) flush();
+        bufferTurn = row.turn;
+        buffer.add(row);
+        continue;
+      }
+      flush();
+      pieces.add(_RowPiece(row));
+    }
+    flush();
+    return pieces;
+  }
+
   @override
   Widget build(BuildContext context) {
+    final rows = timeline.rows.toList(growable: false);
     final files = _deliveries(rows);
-    final shown = [
-      for (final row in rows)
-        if (row.kind != DshRowKind.delivery) row,
-    ].reversed.toList(growable: false);
+    final shown = _pieces(timeline).reversed.toList(growable: false);
     final head = files.isEmpty ? 0 : 1;
     return ListView.builder(
       controller: controller,
       reverse: true,
-      padding: const EdgeInsets.only(top: 10, bottom: 6),
-      itemCount: shown.length + head + (more ? 1 : 0),
+      padding: const EdgeInsets.fromLTRB(DlSpace.gutter, 10, DlSpace.gutter, 6),
+      itemCount: shown.length + head + (timeline.hasMore ? 1 : 0),
       itemBuilder: (context, index) {
         // reverse 列表里 index 0 是最底下：交付文件卡固定放在会话末尾。
         if (index == 0 && head == 1) {
@@ -1064,22 +1313,180 @@ class _Messages extends StatelessWidget {
             ),
           );
         }
-        final row = shown[position];
+        final piece = shown[position];
         // reverse 视图里「上面」是索引更大的那一项。
         final aboveKind = position + 1 < shown.length
             ? shown[position + 1].kind
             : null;
+        final gap = piece is _FoldPiece
+            ? DlSpace.inTurn
+            : _gap(aboveKind, piece.kind);
         return Padding(
-          key: ValueKey(row.id),
-          padding: EdgeInsets.only(top: _gap(aboveKind, row.kind), bottom: 0),
-          child: _TimelineItem(
-            line: row,
-            connection: connection,
-            session: session,
-            offline: offline || session == null,
-          ),
+          key: ValueKey(piece.key),
+          padding: EdgeInsets.only(top: gap, bottom: 0),
+          child: switch (piece) {
+            _RowPiece(:final row) => _TimelineItem(
+              line: row,
+              connection: connection,
+              session: session,
+              offline: offline || session == null,
+            ),
+            _FoldPiece() => _TurnFold(
+              piece: piece,
+              connection: connection,
+              session: session,
+              offline: offline || session == null,
+            ),
+          },
         );
       },
+    );
+  }
+
+  bool get more => timeline.hasMore;
+}
+
+/// 列表里的一项：一条原始行，或者一轮折叠。
+sealed class _Piece {
+  String get key;
+  DshRowKind get kind;
+}
+
+class _RowPiece extends _Piece {
+  _RowPiece(this.row);
+  final DshTimelineRow row;
+  @override
+  String get key => row.id;
+  @override
+  DshRowKind get kind => row.kind;
+}
+
+class _FoldPiece extends _Piece {
+  _FoldPiece({
+    required this.turn,
+    required this.rows,
+    required this.duration,
+    required this.tools,
+  });
+
+  final String turn;
+  final List<DshTimelineRow> rows;
+  final Duration? duration;
+  final int tools;
+
+  @override
+  String get key => 'fold:$turn';
+  @override
+  DshRowKind get kind => DshRowKind.tool;
+
+  String get label {
+    final parts = <String>['工作了 ${_durationLabel(duration)}'];
+    if (tools > 0) parts.add('$tools 个工具调用');
+    if (rows.length > tools) parts.add('${rows.length - tools} 条记录');
+    return parts.join(' · ');
+  }
+}
+
+String _durationLabel(Duration? duration) {
+  if (duration == null) return '一会儿';
+  final seconds = duration.inSeconds;
+  if (seconds < 60) return '$seconds 秒';
+  final minutes = seconds ~/ 60;
+  final rest = seconds % 60;
+  return '$minutes 分 $rest 秒';
+}
+
+/// 一轮结束后的折叠块：一行「工作了多久 · 几个工具」，点开才是那些卡片。
+class _TurnFold extends StatefulWidget {
+  const _TurnFold({
+    required this.piece,
+    required this.connection,
+    required this.session,
+    required this.offline,
+  });
+
+  final _FoldPiece piece;
+  final DshHostConnection connection;
+  final DshSession? session;
+  final bool offline;
+
+  @override
+  State<_TurnFold> createState() => _TurnFoldState();
+}
+
+class _TurnFoldState extends State<_TurnFold> {
+  bool _open = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            borderRadius: DlShape.radiusSm,
+            onTap: () => setState(() => _open = !_open),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 30),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.bolt_outlined,
+                      size: 15,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 7),
+                    Expanded(
+                      child: Text(
+                        widget.piece.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          fontSize: 12.5,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    AnimatedRotation(
+                      turns: _open ? 0.5 : 0,
+                      duration: DlMotion.of(context, DlMotion.standard),
+                      curve: DlMotion.std,
+                      child: Icon(
+                        Icons.expand_more,
+                        size: 16,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+        DlReveal(
+          expanded: _open,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final row in widget.piece.rows)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: _TimelineItem(
+                    line: row,
+                    connection: widget.connection,
+                    session: widget.session,
+                    offline: widget.offline,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

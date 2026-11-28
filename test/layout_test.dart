@@ -3,6 +3,7 @@ import 'package:deeplink/features/chat/chat_models.dart';
 import 'package:deeplink/features/models/model_catalog.dart';
 import 'package:deeplink/features/settings/settings_page.dart';
 import 'package:deeplink/main.dart';
+import 'package:deeplink/ui/deeplink_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -84,7 +85,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.byType(ActionChip));
+      await tester.tap(find.byType(DlCapsule).first);
       await tester.pumpAndSettle();
       final slider = tester.widget<Slider>(find.byType(Slider));
       expect(slider.divisions, 3);
