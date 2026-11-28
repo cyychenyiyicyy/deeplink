@@ -8,9 +8,13 @@ import 'features/hosts/host_page.dart';
 import 'features/hosts/host_controller.dart';
 import 'features/models/model_picker_page.dart';
 import 'features/settings/settings_page.dart';
+import 'platform/app_foreground.dart';
 import 'ui/deeplink_ui.dart';
 
-void main() => runApp(const ProviderScope(child: DeeplinkApp()));
+void main() {
+  AppForegroundWatcher.install();
+  runApp(const ProviderScope(child: DeeplinkApp()));
+}
 
 final _router = GoRouter(
   routes: [

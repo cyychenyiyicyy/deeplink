@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../data/app_services.dart';
 import '../../data/notification_settings.dart';
+import '../../platform/app_foreground.dart';
 import '../../platform/app_notifications.dart';
 import 'dsh_client.dart';
 import 'host_cache.dart';
@@ -88,7 +89,7 @@ class HostController extends Notifier<HostState> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final host = this.state;
-    _inForeground = state == AppLifecycleState.resumed;
+    _inForeground = appInForeground.value;
     if (state == AppLifecycleState.resumed && host.connection != null) {
       if (host.error != null || host.connection!.cachedOnly) {
         unawaited(reconnect());
@@ -170,8 +171,13 @@ class HostController extends Notifier<HostState> with WidgetsBindingObserver {
     } catch (_) {}
 
     if (settings.keepAlive) {
+      final first = running.isEmpty
+          ? null
+          : sessions.where((item) => item.id == running.first).firstOrNull;
       final body = running.isEmpty
           ? '已连接，随时可以继续对话'
+          : running.length == 1
+          ? '正在执行：${first?.title ?? '会话'}'
           : '${running.length} 个会话在运行';
       if (_keepAliveOn) {
         await AppNotifications.updateKeepAlive(body: body);

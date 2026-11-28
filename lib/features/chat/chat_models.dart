@@ -157,6 +157,7 @@ class ChatMessage {
     this.status = ReplyStatus.complete,
     this.error = '',
     this.searches = const [],
+    this.images = const [],
   });
 
   final MessageRole role;
@@ -166,12 +167,16 @@ class ChatMessage {
   final String error;
   final List<SearchActivity> searches;
 
+  /// 用户随消息发出去的图片（应用私有目录里的绝对路径）。
+  final List<String> images;
+
   ChatMessage copyWith({
     String? text,
     String? reasoning,
     ReplyStatus? status,
     String? error,
     List<SearchActivity>? searches,
+    List<String>? images,
   }) {
     return ChatMessage(
       role: role,
@@ -180,6 +185,7 @@ class ChatMessage {
       status: status ?? this.status,
       error: error ?? this.error,
       searches: searches ?? this.searches,
+      images: images ?? this.images,
     );
   }
 
@@ -192,6 +198,13 @@ class ChatMessage {
       reasoning: json['reasoning'] as String? ?? '',
       status: status == ReplyStatus.generating ? ReplyStatus.stopped : status,
       error: json['error'] as String? ?? '',
+      images: switch (json['images']) {
+        final List list => [
+          for (final item in list)
+            if (item is String) item,
+        ],
+        _ => const [],
+      },
       searches: searches is List
           ? searches.map(SearchActivity.parse).nonNulls.toList(growable: false)
           : [?SearchActivity.parse(json['search'])],

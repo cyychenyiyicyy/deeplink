@@ -241,6 +241,16 @@ class DshHostConnection {
     });
   }
 
+  /// session/projections：不激活会话的只读快照，值里含 title / subagentCatalog 等。
+  Future<Map?> projectionsOf(DshSession session) async {
+    final value = await call('session/projections', {
+      'request': {'sessionId': session.id},
+    });
+    if (value is! Map) return null;
+    final values = value['values'];
+    return values is Map ? values : null;
+  }
+
   Future<void> stop(DshSession session) async {
     await call('session/cancel', {
       'request': {'sessionId': session.id},

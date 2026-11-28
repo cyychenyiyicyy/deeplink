@@ -17,6 +17,7 @@ class MainActivity : FlutterActivity() {
     private var pendingSave: Pair<File, MethodChannel.Result>? = null
     private val saveRequest = 7421
     private var notifications: AppNotifications? = null
+    private var picker: PickerChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -39,6 +40,10 @@ class MainActivity : FlutterActivity() {
         notifications = notificationBridge
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, AppNotifications.CHANNEL)
             .setMethodCallHandler { call, result -> notificationBridge.onMethodCall(call, result) }
+        val pickerBridge = PickerChannel(this)
+        picker = pickerBridge
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PickerChannel.CHANNEL)
+            .setMethodCallHandler { call, result -> pickerBridge.onMethodCall(call, result) }
     }
 
     override fun onRequestPermissionsResult(
@@ -53,6 +58,8 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         notifications?.dispose()
         notifications = null
+        picker?.dispose()
+        picker = null
         super.onDestroy()
     }
 
@@ -88,6 +95,8 @@ class MainActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        // The media picker owns its own request code; forward before the save-only early return.
+        picker?.onActivityResult(requestCode, resultCode, data)
         if (requestCode != saveRequest) return
         val (file, result) = pendingSave ?: return
         pendingSave = null

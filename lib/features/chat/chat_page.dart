@@ -1,8 +1,11 @@
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../platform/media_picker.dart';
 import '../../ui/deeplink_ui.dart';
 import '../models/model_picker_page.dart';
 import '../messages/message_content.dart';
@@ -342,6 +345,11 @@ class _ChatConversationState extends ConsumerState<_ChatConversation> {
                   padding: const EdgeInsets.fromLTRB(12, 3, 8, 6),
                   child: Column(
                     children: [
+                      if (controller.draftImages.isNotEmpty)
+                        _DraftImages(
+                          paths: controller.draftImages,
+                          onRemove: controller.removeImage,
+                        ),
                       TextField(
                         controller: _draft,
                         minLines: 1,
@@ -357,6 +365,22 @@ class _ChatConversationState extends ConsumerState<_ChatConversation> {
                       ),
                       Row(
                         children: [
+                          IconButton(
+                            tooltip: '发送图片',
+                            visualDensity: VisualDensity.compact,
+                            iconSize: 19,
+                            onPressed: generating
+                                ? null
+                                : () async {
+                                    final picked =
+                                        await MediaPicker.pickImages();
+                                    if (picked.isEmpty) return;
+                                    controller.addImages([
+                                      for (final item in picked) item.path,
+                                    ]);
+                                  },
+                            icon: const Icon(Icons.image_outlined),
+                          ),
                           Expanded(
                             child: Wrap(
                               spacing: 4,
@@ -423,6 +447,73 @@ class _ChatConversationState extends ConsumerState<_ChatConversation> {
   }
 }
 
+/// 输入框里还没发出去的图片缩略图。
+class _DraftImages extends StatelessWidget {
+  const _DraftImages({required this.paths, required this.onRemove});
+
+  final List<String> paths;
+  final ValueChanged<String> onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return SizedBox(
+      height: 62,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        itemCount: paths.length,
+        separatorBuilder: (_, _) => const SizedBox(width: 6),
+        itemBuilder: (context, index) {
+          final path = paths[index];
+          return Stack(
+            clipBehavior: Clip.none,
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: Image.file(
+                  File(path),
+                  width: 54,
+                  height: 54,
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, _, _) => Container(
+                    width: 54,
+                    height: 54,
+                    color: scheme.surfaceContainerHigh,
+                    child: Icon(
+                      Icons.broken_image_outlined,
+                      size: 18,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                right: -6,
+                top: -6,
+                child: InkWell(
+                  onTap: () => onRemove(path),
+                  customBorder: const CircleBorder(),
+                  child: Container(
+                    width: 20,
+                    height: 20,
+                    decoration: BoxDecoration(
+                      color: scheme.surfaceContainerHighest,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: scheme.outlineVariant),
+                    ),
+                    child: Icon(Icons.close, size: 13, color: scheme.onSurface),
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
 class _MessageTile extends StatelessWidget {
   const _MessageTile({required this.message, this.onRetry});
 
@@ -444,9 +535,38 @@ class _MessageTile extends StatelessWidget {
             color: scheme.secondaryContainer,
             borderRadius: BorderRadius.circular(18),
           ),
-          child: MessageContent(
-            message.text,
-            color: scheme.onSecondaryContainer,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (message.images.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Wrap(
+                    spacing: 4,
+                    runSpacing: 4,
+                    alignment: WrapAlignment.end,
+                    children: [
+                      for (final path in message.images)
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(10),
+                          child: Image.file(
+                            File(path),
+                            width: 128,
+                            height: 128,
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              if (message.text.isNotEmpty)
+                MessageContent(
+                  message.text,
+                  color: scheme.onSecondaryContainer,
+                ),
+            ],
           ),
         ),
       );

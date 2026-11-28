@@ -223,11 +223,40 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
   Future<void> _showSubagents(BuildContext context) async {
     final parent = widget.session;
     if (parent == null) return;
-    final agents = ref
-        .read(hostProvider)
-        .sessions
-        .where((item) => item.isSubagent && item.parent == parent.id)
-        .toList(growable: false);
+    // 子智能体的「标题」在父会话的 subagentCatalog 投影里（label），
+    // session/list 里的 title 往往还是提示词前几个字。
+    final labels = <String, String>{};
+    try {
+      final values = await widget.connection.projectionsOf(parent);
+      final catalog = values?['subagentCatalog'];
+      if (catalog is List) {
+        for (final item in catalog.whereType<Map>()) {
+          final id = item['id'];
+          final label = item['label'];
+          if (id is String && label is String && label.isNotEmpty) {
+            labels[id] = label;
+          }
+        }
+      }
+    } catch (_) {}
+    if (!context.mounted) return;
+    final agents = <DshSession>[];
+    for (final item in ref.read(hostProvider).sessions) {
+      if (!item.isSubagent || item.parent != parent.id) continue;
+      final label = labels[item.id];
+      agents.add(
+        label == null || label == item.title
+            ? item
+            : item.copyWith(title: label),
+      );
+    }
+    // 主机只给 catalog、不给 session 行时，补上占位行，点进去照样能看。
+    for (final entry in labels.entries) {
+      if (agents.any((item) => item.id == entry.key)) continue;
+      agents.add(
+        DshSession(id: entry.key, title: entry.value, parent: parent.id),
+      );
+    }
     final picked = await showModalBottomSheet<DshSession>(
       context: context,
       showDragHandle: true,
@@ -1237,41 +1266,62 @@ class _Messages extends StatelessWidget {
         .toList(growable: false);
   }
 
-  /// 把「已经结束的一轮」里的过程行（工具 / 上下文）折成一块，
-  /// 助手正文与用户消息保持原样。
+  /// 把「已经结束的一轮」整体折起来：这一轮里的思考与工具调用都收进一块，
+  /// 只把这一轮的正文留在外面。正在跑的那一轮不折。
   static List<_Piece> _pieces(DshTimeline timeline) {
     final pieces = <_Piece>[];
-    final buffer = <DshTimelineRow>[];
-    var bufferTurn = '';
+    final group = <DshTimelineRow>[];
+    var groupTurn = '';
+
     void flush() {
-      if (buffer.isEmpty) return;
-      final rows = [...buffer];
-      buffer.clear();
-      final tools = rows.where((row) => row.kind == DshRowKind.tool).length;
-      if (timeline.isTurnFinished(bufferTurn)) {
+      if (group.isEmpty) return;
+      final rows = [...group];
+      final turn = groupTurn;
+      group.clear();
+      if (!timeline.isTurnFinished(turn)) {
+        pieces.addAll(rows.map(_RowPiece.new));
+        return;
+      }
+      final entries = <Object>[];
+      final answers = <DshTimelineRow>[];
+      var tools = 0;
+      for (final row in rows) {
+        switch (row.kind) {
+          case DshRowKind.assistant:
+            if (row.reasoning.isNotEmpty) entries.add(row.reasoning);
+            if (row.text.isNotEmpty) {
+              answers.add(row.copyWith(reasoning: ''));
+            }
+          case DshRowKind.tool:
+            tools++;
+            entries.add(row);
+          default:
+            entries.add(row);
+        }
+      }
+      if (entries.isNotEmpty) {
         pieces.add(
           _FoldPiece(
-            turn: bufferTurn,
-            rows: rows,
-            duration: timeline.turnDuration(bufferTurn),
+            turn: turn,
+            entries: entries,
+            duration: timeline.turnDuration(turn),
             tools: tools,
           ),
         );
-      } else {
-        pieces.addAll(rows.map(_RowPiece.new));
       }
+      pieces.addAll(answers.map(_RowPiece.new));
     }
 
     for (final row in timeline.rows) {
       if (row.kind == DshRowKind.delivery) continue;
-      if (row.kind == DshRowKind.tool || row.kind == DshRowKind.context) {
-        if (buffer.isNotEmpty && bufferTurn != row.turn) flush();
-        bufferTurn = row.turn;
-        buffer.add(row);
+      if (row.kind == DshRowKind.user) {
+        flush();
+        pieces.add(_RowPiece(row));
         continue;
       }
-      flush();
-      pieces.add(_RowPiece(row));
+      if (group.isNotEmpty && groupTurn != row.turn) flush();
+      groupTurn = row.turn;
+      group.add(row);
     }
     flush();
     return pieces;
@@ -1364,13 +1414,15 @@ class _RowPiece extends _Piece {
 class _FoldPiece extends _Piece {
   _FoldPiece({
     required this.turn,
-    required this.rows,
+    required this.entries,
     required this.duration,
     required this.tools,
   });
 
   final String turn;
-  final List<DshTimelineRow> rows;
+
+  /// 这一轮的过程：DshTimelineRow（工具 / 上下文）或 String（一段思考）。
+  final List<Object> entries;
   final Duration? duration;
   final int tools;
 
@@ -1382,7 +1434,8 @@ class _FoldPiece extends _Piece {
   String get label {
     final parts = <String>['工作了 ${_durationLabel(duration)}'];
     if (tools > 0) parts.add('$tools 个工具调用');
-    if (rows.length > tools) parts.add('${rows.length - tools} 条记录');
+    final thinking = entries.whereType<String>().length;
+    if (thinking > 0) parts.add('$thinking 段思考');
     return parts.join(' · ');
   }
 }
@@ -1473,15 +1526,22 @@ class _TurnFoldState extends State<_TurnFold> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              for (final row in widget.piece.rows)
+              for (final entry in widget.piece.entries)
                 Padding(
                   padding: const EdgeInsets.only(top: 2),
-                  child: _TimelineItem(
-                    line: row,
-                    connection: widget.connection,
-                    session: widget.session,
-                    offline: widget.offline,
-                  ),
+                  child: switch (entry) {
+                    final String thinking => MessageReasoning(
+                      thinking,
+                      streaming: false,
+                    ),
+                    final DshTimelineRow row => _TimelineItem(
+                      line: row,
+                      connection: widget.connection,
+                      session: widget.session,
+                      offline: widget.offline,
+                    ),
+                    _ => const SizedBox.shrink(),
+                  },
                 ),
             ],
           ),

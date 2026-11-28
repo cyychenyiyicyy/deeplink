@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
@@ -114,10 +115,13 @@ class ModelApiClient {
     }
     var stopped = false;
     unawaited(abort.then((_) => stopped = true));
-    final history = <Map<String, Object?>>[
-      for (final message in messages)
-        {'role': message.role.name, 'content': message.text},
-    ];
+    final history = <Map<String, Object?>>[];
+    for (final message in messages) {
+      history.add({
+        'role': message.role.name,
+        'content': await _contentFor(message, anthropic: anthropic),
+      });
+    }
     var offersSearch = webSearch != null;
     var round = 0;
     final searches = <String, ModelSearchResult>{};
@@ -260,6 +264,52 @@ class ModelApiClient {
       );
       round++;
     }
+  }
+
+  /// 有图片时把内容换成多块结构（OpenAI 用 image_url data URI，Anthropic 用 base64）；
+  /// 没有图片就还是纯文本，兼容老供应商。
+  Future<Object?> _contentFor(
+    ChatMessage message, {
+    required bool anthropic,
+  }) async {
+    if (message.images.isEmpty) return message.text;
+    final blocks = <Map<String, Object?>>[];
+    for (final path in message.images) {
+      try {
+        final file = File(path);
+        if (!await file.exists()) continue;
+        final bytes = await file.readAsBytes();
+        if (bytes.isEmpty || bytes.length > 6 * 1024 * 1024) continue;
+        final media = path.toLowerCase().endsWith('.png')
+            ? 'image/png'
+            : path.toLowerCase().endsWith('.webp')
+            ? 'image/webp'
+            : 'image/jpeg';
+        final data = base64Encode(bytes);
+        blocks.add(
+          anthropic
+              ? {
+                  'type': 'image',
+                  'source': {
+                    'type': 'base64',
+                    'media_type': media,
+                    'data': data,
+                  },
+                }
+              : {
+                  'type': 'image_url',
+                  'image_url': {'url': 'data:$media;base64,$data'},
+                },
+        );
+      } catch (_) {
+        continue;
+      }
+    }
+    if (blocks.isEmpty) return message.text;
+    return [
+      ...blocks,
+      {'type': 'text', 'text': message.text},
+    ];
   }
 
   ChatDelta _chatDelta(Map delta, {required bool anthropic}) {

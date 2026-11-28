@@ -5,6 +5,10 @@ import 'dart:math';
 import 'package:characters/characters.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../data/notification_settings.dart';
+import '../../platform/app_foreground.dart';
+import '../../platform/app_notifications.dart';
+
 import '../../data/app_services.dart';
 import '../models/model_catalog.dart';
 import '../search/web_search.dart';
@@ -59,7 +63,37 @@ class ChatController extends AsyncNotifier<ChatState> {
   static const _accountsKey = 'deeplink.model-accounts.v1';
   Map<String, ({ModelConnection connection, String key})> _accounts = {};
   final _random = Random.secure();
+  final _draftImages = <String>[];
   Completer<void>? _abort;
+
+  /// 还在输入框里、没发出去的图片（应用私有目录路径）。
+  List<String> get draftImages => List.unmodifiable(_draftImages);
+
+  void addImages(List<String> paths) {
+    if (paths.isEmpty) return;
+    _draftImages.addAll(paths.take(6 - _draftImages.length));
+    if (_draftImages.length > 6) {
+      _draftImages.removeRange(6, _draftImages.length);
+    }
+    if (state.value case final current?) {
+      state = AsyncData(current.copyWith());
+    }
+  }
+
+  void removeImage(String path) {
+    if (!_draftImages.remove(path)) return;
+    if (state.value case final current?) {
+      state = AsyncData(current.copyWith());
+    }
+  }
+
+  void clearImages() {
+    if (_draftImages.isEmpty) return;
+    _draftImages.clear();
+    if (state.value case final current?) {
+      state = AsyncData(current.copyWith());
+    }
+  }
 
   @override
   Future<ChatState> build() async {
@@ -291,7 +325,11 @@ class ChatController extends AsyncNotifier<ChatState> {
         ? session.messages.sublist(0, session.messages.length - 1)
         : [
             ...session.messages,
-            ChatMessage(role: MessageRole.user, text: draft),
+            ChatMessage(
+              role: MessageRole.user,
+              text: draft,
+              images: [..._draftImages],
+            ),
           ];
     final abort = Completer<void>();
     _abort = abort;
@@ -312,6 +350,7 @@ class ChatController extends AsyncNotifier<ChatState> {
     );
     try {
       await _update(liveSession, promote: true);
+      _draftImages.clear();
       if (account == null) {
         throw const ChatApiException('请先在设置中连接模型供应商。');
       }
@@ -409,6 +448,7 @@ class ChatController extends AsyncNotifier<ChatState> {
       reply = reply.copyWith(
         status: abort.isCompleted ? ReplyStatus.stopped : ReplyStatus.complete,
       );
+      if (!abort.isCompleted) unawaited(_notifyReplyDone(liveSession));
     } catch (error) {
       reply = abort.isCompleted
           ? reply.copyWith(status: ReplyStatus.stopped)
@@ -442,6 +482,17 @@ class ChatController extends AsyncNotifier<ChatState> {
         ],
       messages.last,
     ];
+  }
+
+  /// 本地对话跑完一轮时，如果人在别的 App 里就发一条通知。
+  Future<void> _notifyReplyDone(ChatSession session) async {
+    if (appInForeground.value) return;
+    var enabled = true;
+    try {
+      enabled = ref.read(notificationSettingsProvider).value?.finished ?? true;
+    } catch (_) {}
+    if (!enabled) return;
+    await AppNotifications.showFinished(title: session.title, body: '回答已完成');
   }
 
   void stop() {
