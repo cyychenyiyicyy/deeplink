@@ -11,7 +11,11 @@ import 'dsh_timeline.dart';
 import 'host_cache.dart';
 import 'host_controller.dart';
 import 'host_tools_page.dart';
+import 'host_interactions.dart';
 import 'host_ui.dart';
+import 'interaction_sheets.dart';
+import 'session_control_sheets.dart';
+import 'session_controls.dart';
 import 'workspace_files.dart';
 
 /// 远程会话页。
@@ -46,12 +50,23 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
   final _scroll = ScrollController();
   final _timeline = DshTimeline();
   late final HostCache _cache;
+  late final SessionControls _controls = SessionControls(widget.connection);
+  late final DshHostInteractions _interactions = DshHostInteractions(
+    widget.connection,
+  );
+  final _pendingApprovals = <HostApproval>[];
+  final _pendingQuestions = <HostQuestionRequest>[];
+  StreamSubscription<HostApproval>? _approvalSub;
+  StreamSubscription<HostQuestionRequest>? _questionSub;
+  bool _showingInteraction = false;
   Timer? _cacheWrite;
   StreamSubscription<Object?>? _subscription;
   Timer? _snapshotTimeout;
   bool _loading = true;
   bool _sending = false;
   bool _paging = false;
+  bool _applied = false;
+  RemoteSendMode _mode = RemoteSendMode.steer;
   int _generation = 0;
   String? _error;
   bool _cached = false;
@@ -66,7 +81,127 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
     super.initState();
     _cache = ref.read(hostCacheProvider);
     _timeline.running = widget.session?.running ?? false;
+    if (!widget.connection.cachedOnly) {
+      unawaited(_controls.load().then((_) => _restoreControls()));
+      if (widget.session != null) _listenInteractions();
+    }
     unawaited(_start());
+  }
+
+  void _listenInteractions() {
+    _interactions.start();
+    _approvalSub = _interactions.approvals.stream.listen((approval) {
+      if (!mounted) return;
+      final session = widget.session;
+      if (session != null &&
+          approval.sessionId.isNotEmpty &&
+          approval.sessionId != session.id) {
+        return;
+      }
+      _pendingApprovals.add(approval);
+      setState(() {});
+      unawaited(_pumpInteractions());
+    });
+    _questionSub = _interactions.questions.stream.listen((request) {
+      if (!mounted) return;
+      final session = widget.session;
+      if (session != null &&
+          request.sessionId.isNotEmpty &&
+          request.sessionId != session.id) {
+        return;
+      }
+      _pendingQuestions.add(request);
+      setState(() {});
+      unawaited(_pumpInteractions());
+    });
+  }
+
+  /// 一条一条地弹；关掉不答就留在队列里，由输入框上方的条子提示。
+  Future<void> _pumpInteractions() async {
+    if (_showingInteraction || !mounted) return;
+    if (_pendingApprovals.isEmpty && _pendingQuestions.isEmpty) return;
+    _showingInteraction = true;
+    try {
+      if (_pendingApprovals.isNotEmpty) {
+        final approval = _pendingApprovals.first;
+        final allow = await showApprovalSheet(context, approval);
+        if (!mounted) return;
+        if (allow != null) {
+          _pendingApprovals.remove(approval);
+          setState(() {});
+          try {
+            await _interactions.answerApproval(approval, allow: allow);
+          } catch (error) {
+            if (mounted) showHostError(context, error);
+          }
+        }
+      } else {
+        final request = _pendingQuestions.first;
+        final answers = await showQuestionSheet(context, request);
+        if (!mounted) return;
+        if (answers != null) {
+          _pendingQuestions.remove(request);
+          setState(() {});
+          try {
+            await _interactions.answerQuestions(request, answers);
+          } catch (error) {
+            if (mounted) showHostError(context, error);
+          }
+        }
+      }
+    } finally {
+      _showingInteraction = false;
+    }
+    if (mounted &&
+        (_pendingApprovals.isNotEmpty || _pendingQuestions.isNotEmpty)) {
+      await _pumpInteractions();
+    }
+  }
+
+  int get _waitingCount => _pendingApprovals.length + _pendingQuestions.length;
+
+  /// 记住这台主机上一次用的权限模式，新会话直接沿用。
+  Future<void> _restoreControls() async {
+    if (!mounted) return;
+    final saved = await _cache.read(widget.connection.cacheScope, 'controls');
+    if (!mounted || saved == null) return;
+    final permission = saved['permission'];
+    if (permission is String && !_composing) {
+      _controls.selectPermission(permission, markTouched: false);
+    } else if (permission is String) {
+      _controls.selectPermission(permission, markTouched: false);
+    }
+    final model = saved['model'];
+    if (model is String) {
+      final match = _controls.models
+          .where((item) => item.key == model)
+          .firstOrNull;
+      if (match != null) {
+        _controls.selectModel(match, markTouched: false);
+        if (saved['effort'] case final String effort) {
+          _controls.selectEffort(effort, markTouched: false);
+        }
+      }
+    }
+    if (saved['preset'] case final String preset when _composing) {
+      _controls.selectPreset(preset, markTouched: false);
+    }
+    if (saved['workspace'] case final String workspace when _composing) {
+      _controls.selectWorkspace(workspace);
+    }
+    setState(() {});
+  }
+
+  Future<void> _rememberControls() async {
+    final files = <String, Object?>{
+      'permission': ?_controls.permission,
+      'model': ?_controls.model?.key,
+      'effort': ?_controls.effort,
+      'preset': ?_controls.preset,
+      'workspace': ?_controls.workspaceId,
+    };
+    if (files.isEmpty) return;
+    await _cache.save(widget.connection.cacheScope, 'controls', files);
   }
 
   Future<void> _start() async {
@@ -236,19 +371,62 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
     }
     final text = _draft.text.trim();
     if (text.isEmpty) return;
+    final mode = _mode;
     setState(() => _sending = true);
     try {
       var session = widget.session;
       if (session == null) {
-        // 先建会话，再发消息；失败时输入框里的字原样留着，可以直接再点发送。
-        session = await widget.connection.createSession(cwd: _cwd);
+        // 先建会话（带上模式与工作区），把模型/权限落到它上面，再发消息；
+        // 失败时输入框里的字原样留着，可以直接再点发送。
+        session = await widget.connection.createSession(
+          cwd: _cwd,
+          workspaceId: _controls.workspaceId,
+          agentPreset: _controls.preset,
+        );
+        final problems = await _controls.applyTo(session.id, all: true);
         await widget.connection.prompt(session, text);
+        await _rememberControls();
         if (!mounted) return;
         _draft.clear();
+        if (problems.isNotEmpty) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('部分设置没有生效：${problems.join('；')}')),
+          );
+        }
         widget.onCreated?.call(session);
         return;
       }
-      await widget.connection.prompt(session, text);
+      if (!_applied) {
+        final problems = await _controls.applyTo(session.id);
+        _applied = true;
+        await _rememberControls();
+        if (problems.isNotEmpty && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('部分设置没有生效：${problems.join('；')}')),
+          );
+        }
+      }
+      final running = _running;
+      if (running && mode == RemoteSendMode.interrupt) {
+        await widget.connection.stop(session);
+      }
+      await widget.connection.prompt(
+        session,
+        text,
+        mode: running && mode == RemoteSendMode.steer ? 'steer' : 'queue',
+      );
+      if (running && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 2),
+            content: Text(switch (mode) {
+              RemoteSendMode.steer => '已插话，AI 下一步会看到',
+              RemoteSendMode.interrupt => '已打断这一轮并重新发送',
+              RemoteSendMode.queue => '已排队，这一轮结束后发送',
+            }),
+          ),
+        );
+      }
       if (mounted && _draft.text.trim() == text) {
         _draft.clear();
         _queueCache();
@@ -270,6 +448,10 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
     unawaited(_subscription?.cancel());
     _scroll.dispose();
     _draft.dispose();
+    _controls.dispose();
+    unawaited(_approvalSub?.cancel());
+    unawaited(_questionSub?.cancel());
+    _interactions.dispose();
     super.dispose();
   }
 
@@ -281,6 +463,7 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
         host?.reconnecting == true ||
         host?.error != null ||
         _error != null;
+    final theme = Theme.of(context);
     final rows = _timeline.rows.toList();
     final more = _timeline.hasMore && _timeline.firstSequence != null;
     return Scaffold(
@@ -365,11 +548,68 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
                       ],
                     ),
                   ),
+                if (!offline && _waitingCount > 0 && !_showingInteraction)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+                    child: Material(
+                      color: theme.colorScheme.secondaryContainer,
+                      borderRadius: DlShape.radiusSm,
+                      child: InkWell(
+                        borderRadius: DlShape.radiusSm,
+                        onTap: () => unawaited(_pumpInteractions()),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(10, 7, 8, 7),
+                          child: Row(
+                            children: [
+                              const DlStatusDot(size: 6),
+                              const SizedBox(width: 7),
+                              Expanded(
+                                child: Text(
+                                  _pendingQuestions.isNotEmpty
+                                      ? '主机在等你回答（$_waitingCount）'
+                                      : '有 $_waitingCount 项等待你确认',
+                                  style: theme.textTheme.labelMedium?.copyWith(
+                                    color:
+                                        theme.colorScheme.onSecondaryContainer,
+                                  ),
+                                ),
+                              ),
+                              Icon(
+                                Icons.chevron_right,
+                                size: 17,
+                                color: theme.colorScheme.onSecondaryContainer,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                if (!offline &&
+                    (_timeline.goal != null ||
+                        _timeline.todos.isNotEmpty ||
+                        _timeline.planMode))
+                  _GoalPlanBars(
+                    goal: _timeline.goal,
+                    planMode: _timeline.planMode,
+                    todos: _timeline.todos,
+                  ),
+                if (!offline)
+                  AnimatedBuilder(
+                    animation: _controls,
+                    builder: (context, _) => RemoteControlBar(
+                      controls: _controls,
+                      composing: _composing,
+                      enabled: !_sending,
+                    ),
+                  ),
                 _Composer(
                   controller: _draft,
                   enabled: !offline,
                   sending: _sending,
                   running: _running && !_composing,
+                  mode: _mode,
+                  onModeChanged: (value) => setState(() => _mode = value),
                   autofocus: _composing,
                   placeholder: _composing ? '给主机发消息…' : '接着问…',
                   onChanged: () => _queueCache(),
@@ -503,6 +743,155 @@ class _AppBarKey extends StatelessWidget {
   );
 }
 
+/// 目标与计划：主机设了才出现，收在输入框上方。
+class _GoalPlanBars extends StatefulWidget {
+  const _GoalPlanBars({
+    required this.goal,
+    required this.planMode,
+    required this.todos,
+  });
+
+  final String? goal;
+  final bool planMode;
+  final List<DshTodo> todos;
+
+  @override
+  State<_GoalPlanBars> createState() => _GoalPlanBarsState();
+}
+
+class _GoalPlanBarsState extends State<_GoalPlanBars> {
+  bool _goalOpen = false;
+  bool _planOpen = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final goal = widget.goal;
+    final done = widget.todos.where((todo) => todo.done).length;
+    Widget row({
+      required IconData icon,
+      required String title,
+      required String detail,
+      VoidCallback? onTap,
+      bool expanded = false,
+    }) => Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+      child: Material(
+        color: scheme.surfaceContainerLow,
+        borderRadius: DlShape.radiusSm,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: DlShape.radiusSm,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(10, 6, 8, 6),
+            child: Row(
+              children: [
+                Icon(icon, size: 15, color: scheme.onSurfaceVariant),
+                const SizedBox(width: 7),
+                Text(
+                  title,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    detail,
+                    maxLines: expanded ? 12 : 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                ),
+                if (onTap != null)
+                  Icon(
+                    expanded ? Icons.expand_less : Icons.expand_more,
+                    size: 16,
+                    color: scheme.onSurfaceVariant,
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (goal != null)
+          row(
+            icon: Icons.flag_outlined,
+            title: '目标',
+            detail: goal,
+            expanded: _goalOpen,
+            onTap: () => setState(() => _goalOpen = !_goalOpen),
+          ),
+        if (widget.todos.isNotEmpty)
+          row(
+            icon: Icons.checklist_rtl,
+            title: '计划',
+            detail: '$done/${widget.todos.length}',
+            expanded: _planOpen,
+            onTap: () => setState(() => _planOpen = !_planOpen),
+          )
+        else if (widget.planMode)
+          row(icon: Icons.checklist_rtl, title: '计划模式', detail: '已开启'),
+        if (_planOpen && widget.todos.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+            child: Container(
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerLow,
+                borderRadius: DlShape.radiusSm,
+              ),
+              padding: const EdgeInsets.fromLTRB(10, 2, 10, 6),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (final todo in widget.todos)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 3),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(
+                            todo.done
+                                ? Icons.check_circle
+                                : Icons.radio_button_unchecked,
+                            size: 14,
+                            color: todo.done
+                                ? scheme.primary
+                                : scheme.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 7),
+                          Expanded(
+                            child: Text(
+                              todo.text,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: todo.done
+                                    ? scheme.onSurfaceVariant
+                                    : scheme.onSurface,
+                                decoration: todo.done
+                                    ? TextDecoration.lineThrough
+                                    : null,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
 class _Banner extends StatelessWidget {
   const _Banner({required this.text, this.trailing, this.error = false});
 
@@ -622,16 +1011,49 @@ class _Messages extends StatelessWidget {
     DshRowKind.assistant => above == DshRowKind.assistant ? 6 : DlSpace.inTurn,
   };
 
+  /// 整段会话交付过的文件，按路径去重，新的在前。
+  static List<DshDeliveredFile> _deliveries(List<DshTimelineRow> rows) {
+    final files = <String, DshDeliveredFile>{};
+    for (final row in rows) {
+      if (row.kind != DshRowKind.delivery) continue;
+      for (final file in row.files) {
+        files[file.path] = file;
+      }
+    }
+    return files.values
+        .toList(growable: false)
+        .reversed
+        .toList(growable: false);
+  }
+
   @override
   Widget build(BuildContext context) {
-    final shown = rows.reversed.toList(growable: false);
+    final files = _deliveries(rows);
+    final shown = [
+      for (final row in rows)
+        if (row.kind != DshRowKind.delivery) row,
+    ].reversed.toList(growable: false);
+    final head = files.isEmpty ? 0 : 1;
     return ListView.builder(
       controller: controller,
       reverse: true,
       padding: const EdgeInsets.only(top: 10, bottom: 6),
-      itemCount: shown.length + (more ? 1 : 0),
+      itemCount: shown.length + head + (more ? 1 : 0),
       itemBuilder: (context, index) {
-        if (index == shown.length) {
+        // reverse 列表里 index 0 是最底下：交付文件卡固定放在会话末尾。
+        if (index == 0 && head == 1) {
+          return Padding(
+            padding: const EdgeInsets.only(top: 12, bottom: 2),
+            child: _DeliveryCard(
+              files: files,
+              offline: offline || session == null,
+              onOpen: (file) =>
+                  openWorkspaceFile(context, connection, session!, file.path),
+            ),
+          );
+        }
+        final position = index - head;
+        if (position == shown.length) {
           return Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
             child: Center(
@@ -642,10 +1064,10 @@ class _Messages extends StatelessWidget {
             ),
           );
         }
-        final row = shown[index];
+        final row = shown[position];
         // reverse 视图里「上面」是索引更大的那一项。
-        final aboveKind = index + 1 < shown.length
-            ? shown[index + 1].kind
+        final aboveKind = position + 1 < shown.length
+            ? shown[position + 1].kind
             : null;
         return Padding(
           key: ValueKey(row.id),
@@ -1147,6 +1569,8 @@ class _Composer extends StatefulWidget {
     required this.enabled,
     required this.sending,
     required this.running,
+    required this.mode,
+    required this.onModeChanged,
     this.autofocus = false,
     required this.placeholder,
     required this.onChanged,
@@ -1158,6 +1582,8 @@ class _Composer extends StatefulWidget {
   final bool enabled;
   final bool sending;
   final bool running;
+  final RemoteSendMode mode;
+  final ValueChanged<RemoteSendMode> onModeChanged;
   final bool autofocus;
   final String placeholder;
   final VoidCallback onChanged;
@@ -1238,21 +1664,30 @@ class _ComposerState extends State<_Composer> {
               ),
             ),
             const SizedBox(width: 6),
+            if (widget.running) ...[
+              _SendModeChip(
+                mode: widget.mode,
+                busy: busy,
+                onChanged: widget.onModeChanged,
+              ),
+              const SizedBox(width: 6),
+              SizedBox.square(
+                dimension: 36,
+                child: _RoundSend(
+                  icon: Icons.stop_rounded,
+                  tone: _SendTone.tonal,
+                  onTap: busy ? null : widget.onStop,
+                ),
+              ),
+              const SizedBox(width: 6),
+            ],
             SizedBox.square(
               dimension: 36,
-              child: widget.running
-                  ? _RoundSend(
-                      icon: Icons.stop_rounded,
-                      tone: _SendTone.tonal,
-                      onTap: busy ? null : widget.onStop,
-                    )
-                  : _RoundSend(
-                      icon: Icons.arrow_upward_rounded,
-                      onTap: busy || !widget.enabled || empty
-                          ? null
-                          : widget.onSend,
-                      busy: busy,
-                    ),
+              child: _RoundSend(
+                icon: Icons.arrow_upward_rounded,
+                onTap: busy || !widget.enabled || empty ? null : widget.onSend,
+                busy: busy,
+              ),
             ),
           ],
         ),
@@ -1262,6 +1697,101 @@ class _ComposerState extends State<_Composer> {
 }
 
 enum _SendTone { filled, tonal }
+
+/// 会话正在跑的时候，新消息怎么进去。
+enum RemoteSendMode {
+  queue('排队', '等这一轮结束再发', Icons.queue),
+  steer('插话', '不打断，AI 下一步就看到', Icons.alt_route),
+  interrupt('打断', '先停下这一轮再发', Icons.stop_circle_outlined);
+
+  const RemoteSendMode(this.label, this.hint, this.icon);
+  final String label;
+  final String hint;
+  final IconData icon;
+}
+
+class _SendModeChip extends StatelessWidget {
+  const _SendModeChip({
+    required this.mode,
+    required this.busy,
+    required this.onChanged,
+  });
+
+  final RemoteSendMode mode;
+  final bool busy;
+  final ValueChanged<RemoteSendMode> onChanged;
+
+  Future<void> _pick(BuildContext context) async {
+    final picked = await showModalBottomSheet<RemoteSendMode>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheet) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+              child: Text(
+                '这条消息怎么发',
+                style: Theme.of(sheet).textTheme.titleSmall,
+              ),
+            ),
+            for (final option in RemoteSendMode.values)
+              ListTile(
+                dense: true,
+                leading: Icon(
+                  option == mode
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_off,
+                  size: 20,
+                ),
+                title: Text(option.label),
+                subtitle: Text(option.hint),
+                onTap: () => Navigator.of(sheet).pop(option),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (picked != null) onChanged(picked);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: '发送方式：${mode.label}',
+      child: SizedBox(
+        height: 30,
+        child: Material(
+          color: scheme.secondaryContainer,
+          shape: const StadiumBorder(),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: busy ? null : () => _pick(context),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 9),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(mode.icon, size: 14, color: scheme.onSecondaryContainer),
+                  const SizedBox(width: 4),
+                  Text(
+                    mode.label,
+                    style: Theme.of(context).textTheme.labelSmall
+                        ?.copyWith(color: scheme.onSecondaryContainer),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
 
 class _RoundSend extends StatelessWidget {
   const _RoundSend({

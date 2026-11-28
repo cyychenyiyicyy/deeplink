@@ -54,11 +54,41 @@ class DshDeliveredFile {
   final String description;
 }
 
+/// 一条计划（todo）。
+class DshTodo {
+  const DshTodo(this.text, this.done);
+  final String text;
+  final bool done;
+
+  static DshTodo? parse(Object? value) {
+    if (value is String) {
+      return value.trim().isEmpty ? null : DshTodo(value.trim(), false);
+    }
+    if (value is! Map) return null;
+    final text =
+        value['text'] ?? value['title'] ?? value['content'] ?? value['task'];
+    if (text is! String || text.trim().isEmpty) return null;
+    final status = value['status'] ?? value['state'];
+    final done =
+        value['done'] == true ||
+        value['completed'] == true ||
+        status == 'completed' ||
+        status == 'done' ||
+        status == 'success';
+    return DshTodo(text.trim(), done);
+  }
+}
+
 class DshTimeline {
   final _journal = SplayTreeMap<int, Map>();
   final _rows = <String, DshTimelineRow>{};
   bool running = false;
   bool hasMore = false;
+
+  /// 主机在会话里设的目标（goal）与计划（plan / todo），显示在输入框上方。
+  String? goal;
+  bool planMode = false;
+  List<DshTodo> todos = const [];
   String? _attempt;
   String _turn = '';
 
@@ -146,6 +176,9 @@ class DshTimeline {
   void _replay() {
     _rows.clear();
     running = false;
+    goal = null;
+    planMode = false;
+    todos = const [];
     _attempt = null;
     _turn = '';
     for (final frame in _journal.values) {
@@ -267,6 +300,15 @@ class DshTimeline {
           step: step,
           fallback: '$seq',
         );
+      case 'goal/change':
+        goal = _goalText(data);
+      case 'plan/mode':
+        planMode = data['active'] == true;
+      case 'todo/write':
+        final raw = data['todos'] ?? data['items'];
+        if (raw is List) {
+          todos = raw.map(DshTodo.parse).nonNulls.toList(growable: false);
+        }
       case 'deliverables/presented':
         _deliveries(data, turn, '$seq');
       case 'context/inject' ||
@@ -575,6 +617,21 @@ Map? _parseMap(Object? value) {
   } on FormatException {
     return null;
   }
+}
+
+String? _goalText(Map data) {
+  if (data['active'] == false || data['removed'] == true) return null;
+  final raw = data['goal'] ?? data['text'] ?? data['value'];
+  if (raw is String) {
+    final text = raw.trim();
+    return text.isEmpty ? null : text;
+  }
+  if (raw is Map) {
+    final text =
+        raw['text'] ?? raw['title'] ?? raw['description'] ?? raw['goal'];
+    if (text is String && text.trim().isNotEmpty) return text.trim();
+  }
+  return null;
 }
 
 String _step(Map data) => '${data['turn'] ?? '?'}/${data['step'] ?? '?'}';

@@ -50,6 +50,13 @@ void main() {
       call: (endpoint, payload) async {
         calls.add(endpoint);
         switch (endpoint) {
+          case 'session/modelCatalog':
+            return {'groups': <Object?>[], 'default': <String, Object?>{}};
+          case 'permissionPresets/catalog':
+            return {'options': <Object?>[], 'defaultPreset': ''};
+          case 'agentPresets/list':
+          case 'agent-preset/list':
+            return <Object?>[];
           case 'session/create':
             expect(payload, {'request': {}});
             return {'sessionId': 'created'};
@@ -97,12 +104,17 @@ void main() {
     await tester.tap(find.widgetWithText(FilledButton, '新对话'));
     await tester.pumpAndSettle();
     expect(find.text('还没有创建会话'), findsOneWidget);
-    expect(calls, isEmpty);
+    expect(calls.where((call) => call == 'session/create'), isEmpty);
     await tester.enterText(find.byType(TextField).last, '你好');
     await tester.pumpAndSettle();
     await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
     await tester.pumpAndSettle();
-    expect(calls.take(2), ['session/create', 'session/prompt']);
+    expect(
+      calls
+          .where((call) => call == 'session/create' || call == 'session/prompt')
+          .toList(),
+      ['session/create', 'session/prompt'],
+    );
     await tester.binding.setSurfaceSize(const Size(390, 740));
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('返回会话列表'));

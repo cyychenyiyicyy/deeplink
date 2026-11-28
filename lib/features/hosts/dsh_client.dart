@@ -185,12 +185,18 @@ class DshHostConnection {
   });
 
   /// 建一个新会话。工作区优先，其次工作目录，都没有就用主机的默认目录。
-  Future<DshSession> createSession({String? cwd, String? workspaceId}) async {
+  Future<DshSession> createSession({
+    String? cwd,
+    String? workspaceId,
+    String? agentPreset,
+  }) async {
     final result = await call('session/create', {
       'request': {
         if (workspaceId != null && workspaceId.isNotEmpty)
           'workspaceId': workspaceId,
         if (cwd != null && cwd.isNotEmpty) 'cwd': cwd,
+        if (agentPreset != null && agentPreset.isNotEmpty)
+          'agentPreset': agentPreset,
       },
     });
     if (result case {'sessionId': final String id} when id.isNotEmpty) {
@@ -210,12 +216,13 @@ class DshHostConnection {
     DshSession session,
     String text, {
     String? requestId,
+    String mode = 'queue',
   }) async {
     await call('session/prompt', {
       'request': {
         'requestId': requestId ?? dshRequestId(),
         'sessionId': session.id,
-        'mode': 'queue',
+        'mode': mode,
         'content': [
           {'type': 'text', 'text': text},
         ],
