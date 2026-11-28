@@ -7,6 +7,8 @@ import '../chat/chat_controller.dart';
 import '../chat/chat_models.dart';
 import '../chat/model_api_client.dart';
 import '../models/model_catalog.dart';
+import '../search/search_widgets.dart';
+import '../hosts/host_cache_page.dart';
 
 class SettingsPage extends ConsumerWidget {
   const SettingsPage({super.key});
@@ -46,6 +48,17 @@ class SettingsPage extends ConsumerWidget {
           children: [
             Text('设置', style: theme.textTheme.headlineSmall),
             const SizedBox(height: 18),
+            const SearchSettingsTile(),
+            ListTile(
+              leading: const Icon(Icons.storage_outlined),
+              title: const Text('远程会话缓存'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () =>
+                  Navigator.of(context, rootNavigator: true).push<void>(
+                    MaterialPageRoute(builder: (_) => const HostCachePage()),
+                  ),
+            ),
+            const SizedBox(height: 14),
             Text('模型供应商', style: theme.textTheme.titleLarge),
             const SizedBox(height: 8),
             if (chat.isLoading) const LinearProgressIndicator(),

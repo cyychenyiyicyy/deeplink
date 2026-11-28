@@ -104,6 +104,7 @@ class ModelApiClient {
     required Future<void> abort,
     ModelEndpoint endpoint = ModelEndpoint.deepSeek,
     String? sessionId,
+    String? searchEvidence,
   }) async* {
     final anthropic = endpoint.protocol == ModelProtocol.anthropic;
     final deepseek = endpoint.id == 'deepseek';
@@ -129,10 +130,13 @@ class ModelApiClient {
           ..body = jsonEncode({
             'model': modelId,
             'messages': [
+              if (!anthropic && searchEvidence != null)
+                {'role': 'system', 'content': searchEvidence},
               for (final message in messages)
                 {'role': message.role.name, 'content': message.text},
             ],
             'stream': true,
+            if (anthropic && searchEvidence != null) 'system': searchEvidence,
             if (anthropic) 'max_tokens': 8192,
             if (anthropic && effort != ThinkingEffort.none) ...{
               'thinking': {'type': 'adaptive'},

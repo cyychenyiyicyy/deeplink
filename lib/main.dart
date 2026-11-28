@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'features/chat/chat_page.dart';
 import 'features/hosts/host_page.dart';
+import 'features/hosts/host_controller.dart';
 import 'features/models/model_picker_page.dart';
 import 'features/settings/settings_page.dart';
 
@@ -59,7 +60,7 @@ class DeeplinkApp extends StatelessWidget {
   }
 }
 
-class _AppShell extends StatelessWidget {
+class _AppShell extends ConsumerWidget {
   const _AppShell({required this.path, required this.child});
 
   final String path;
@@ -75,8 +76,11 @@ class _AppShell extends StatelessWidget {
   static const _selectedIcons = [Icons.chat_bubble, Icons.dns, Icons.settings];
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final index = _routes.indexOf(path);
+    final remoteOpen =
+        path == '/hosts' &&
+        ref.watch(hostProvider.select((host) => host.connection != null));
     void navigate(int target) => context.go(_routes[target]);
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -84,7 +88,7 @@ class _AppShell extends StatelessWidget {
         return Scaffold(
           body: SafeArea(
             bottom: false,
-            child: wide
+            child: wide && !remoteOpen
                 ? Row(
                     children: [
                       SafeArea(
@@ -123,7 +127,9 @@ class _AppShell extends StatelessWidget {
                 : child,
           ),
           bottomNavigationBar:
-              !wide && MediaQuery.viewInsetsOf(context).bottom == 0
+              !wide &&
+                  !remoteOpen &&
+                  MediaQuery.viewInsetsOf(context).bottom == 0
               ? NavigationBar(
                   selectedIndex: index,
                   onDestinationSelected: navigate,

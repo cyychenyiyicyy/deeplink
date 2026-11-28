@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'dsh_client.dart';
@@ -8,26 +11,36 @@ import 'host_controller.dart';
 import 'host_tools_page.dart';
 import 'host_ui.dart';
 
-class HostPage extends ConsumerWidget {
+class HostPage extends ConsumerStatefulWidget {
   const HostPage({super.key});
 
-  Future<void> _choose(
-    BuildContext context,
-    WidgetRef ref,
-    HostConnectionKind kind,
-  ) async {
-    final link = await Navigator.of(context).push<DshHostConnection>(
-      MaterialPageRoute(builder: (_) => HostConnectionPage(kind: kind)),
-    );
+  @override
+  ConsumerState<HostPage> createState() => _HostPageState();
+}
+
+class _HostPageState extends ConsumerState<HostPage> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(ref.read(hostProvider.notifier).restoreLast());
+    });
+  }
+
+  Future<void> _choose(HostConnectionKind kind) async {
+    final link = await Navigator.of(context, rootNavigator: true)
+        .push<DshHostConnection>(
+          MaterialPageRoute(builder: (_) => HostConnectionPage(kind: kind)),
+        );
     if (link == null) return;
-    if (context.mounted) {
+    if (mounted) {
       await ref.read(hostProvider.notifier).attach(link);
     } else {
       await link.close();
     }
   }
 
-  Future<void> _changeHost(BuildContext context, WidgetRef ref) async {
+  Future<void> _changeHost() async {
     final kind = await showModalBottomSheet<HostConnectionKind>(
       context: context,
       showDragHandle: true,
@@ -37,137 +50,178 @@ class HostPage extends ConsumerWidget {
         ),
       ),
     );
-    if (kind != null && context.mounted) await _choose(context, ref, kind);
+    if (kind != null && mounted) await _choose(kind);
+  }
+
+  Future<void> _manage(DshHostConnection link, HostState host) async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheet) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.dns_outlined),
+              title: Text(link.transport),
+              subtitle: Text(link.origin.host),
+            ),
+            for (final (id, name, icon) in const [
+              ('workspace', '工作区', Icons.folder_outlined),
+              ('schedules', '定时任务', Icons.schedule),
+              ('plugins', '主机插件', Icons.extension_outlined),
+              ('change', '切换主机', Icons.swap_horiz),
+              ('disconnect', '断开连接', Icons.link_off),
+            ])
+              ListTile(
+                leading: Icon(icon),
+                title: Text(name),
+                enabled:
+                    !host.reconnecting || id == 'disconnect' || id == 'change',
+                onTap: () => Navigator.of(sheet).pop(id),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || choice == null) return;
+    final controller = ref.read(hostProvider.notifier);
+    if (choice == 'disconnect') {
+      controller.disconnect();
+      return;
+    }
+    if (choice == 'change') {
+      await _changeHost();
+      return;
+    }
+    if (ref.read(hostProvider).connection != link) return;
+    final page = switch (choice) {
+      'workspace' => Scaffold(
+        appBar: AppBar(title: const Text('工作区')),
+        body: _WorkspaceBrowser(
+          connection: link,
+          sessions: host.sessions,
+          refresh: controller.refresh,
+        ),
+      ),
+      'schedules' => HostSchedulesPage(connection: link),
+      _ => HostPluginsPage(connection: link),
+    };
+    await Navigator.of(
+      context,
+      rootNavigator: true,
+    ).push<void>(MaterialPageRoute(builder: (_) => page));
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final host = ref.watch(hostProvider);
     final controller = ref.read(hostProvider.notifier);
     final theme = Theme.of(context);
     final link = host.connection;
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 1000),
-        child: link == null
-            ? ListView(
-                padding: const EdgeInsets.all(18),
-                children: [
-                  Text('远程主机', style: theme.textTheme.headlineSmall),
-                  const SizedBox(height: 12),
-                  if (host.busy) const LinearProgressIndicator(),
-                  if (host.error case final message?)
-                    Text(
-                      message,
-                      style: TextStyle(color: theme.colorScheme.error),
-                    ),
-                  _ConnectionOptions(
-                    onChoose: host.busy
-                        ? null
-                        : (kind) => _choose(context, ref, kind),
+    if (link == null) {
+      return Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 680),
+          child: ListView(
+            padding: const EdgeInsets.all(20),
+            children: [
+              Text('远程主机', style: theme.textTheme.headlineSmall),
+              const SizedBox(height: 16),
+              if (host.busy) const LinearProgressIndicator(),
+              if (host.error case final message?)
+                Text(message, style: TextStyle(color: theme.colorScheme.error)),
+              _ConnectionOptions(onChoose: host.busy ? null : _choose),
+            ],
+          ),
+        ),
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final wide = constraints.maxWidth >= 760;
+        final session = host.active;
+        final sidebar = Material(
+          color: theme.colorScheme.surfaceContainerLow,
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(4, 4, 4, 0),
+                child: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: IconButton(
+                    tooltip: '返回主导航',
+                    onPressed: () => context.go('/'),
+                    icon: const Icon(Icons.arrow_back),
                   ),
-                ],
-              )
-            : DefaultTabController(
-                key: ObjectKey(link),
-                length: 3,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
-                      child: ListTile(
-                        leading: Icon(
-                          Icons.circle,
-                          size: 10,
-                          color: theme.colorScheme.primary,
-                        ),
-                        title: Text(
-                          link.transport,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        subtitle: Text(link.origin.host),
-                        trailing: IconButton(
-                          tooltip: '切换主机',
-                          onPressed: host.busy
-                              ? null
-                              : () => _changeHost(context, ref),
-                          icon: const Icon(Icons.swap_horiz),
-                        ),
-                      ),
-                    ),
-                    const TabBar(
-                      tabs: [
-                        Tab(text: '会话'),
-                        Tab(text: '工作区'),
-                        Tab(text: '连接'),
-                      ],
-                    ),
-                    Expanded(
-                      child: TabBarView(
-                        children: [
-                          _SessionBrowser(
-                            connection: link,
-                            host: host,
-                            refresh: controller.refresh,
-                          ),
-                          _WorkspaceBrowser(
-                            connection: link,
-                            sessions: host.sessions,
-                            refresh: controller.refresh,
-                          ),
-                          ListView(
-                            padding: const EdgeInsets.all(18),
-                            children: [
-                              ListTile(
-                                leading: const Icon(Icons.dns_outlined),
-                                title: Text(link.origin.toString()),
-                                subtitle: Text(link.transport),
-                              ),
-                              ListTile(
-                                leading: const Icon(Icons.schedule),
-                                title: const Text('定时任务'),
-                                trailing: const Icon(Icons.chevron_right),
-                                onTap: () => Navigator.of(context).push<void>(
-                                  MaterialPageRoute(
-                                    builder: (_) =>
-                                        HostSchedulesPage(connection: link),
-                                  ),
-                                ),
-                              ),
-                              ListTile(
-                                leading: const Icon(Icons.extension_outlined),
-                                title: const Text('主机插件'),
-                                trailing: const Icon(Icons.chevron_right),
-                                onTap: () => Navigator.of(context).push<void>(
-                                  MaterialPageRoute(
-                                    builder: (_) =>
-                                        HostPluginsPage(connection: link),
-                                  ),
-                                ),
-                              ),
-                              ListTile(
-                                leading: const Icon(Icons.swap_horiz),
-                                title: const Text('切换主机'),
-                                onTap: host.busy
-                                    ? null
-                                    : () => _changeHost(context, ref),
-                              ),
-                              ListTile(
-                                leading: const Icon(Icons.link_off),
-                                title: const Text('断开连接'),
-                                onTap: host.busy ? null : controller.disconnect,
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
+                  title: const Text('远程会话'),
+                  subtitle: Text(
+                    link.transport,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: IconButton(
+                    tooltip: '主机设置',
+                    onPressed: () => _manage(link, host),
+                    icon: const Icon(Icons.more_vert),
+                  ),
                 ),
               ),
-      ),
+              if (host.reconnecting)
+                ListTile(
+                  dense: true,
+                  leading: const Icon(Icons.sync),
+                  title: Text('正在重连（${host.retry}/5）'),
+                )
+              else if (host.error case final _?)
+                ListTile(
+                  dense: true,
+                  title: const Text('无法连接主机'),
+                  trailing: TextButton(
+                    onPressed: controller.reconnect,
+                    child: const Text('重连'),
+                  ),
+                ),
+              Expanded(
+                child: _SessionBrowser(
+                  connection: link,
+                  host: host,
+                  refresh: controller.refresh,
+                  open: controller.select,
+                ),
+              ),
+            ],
+          ),
+        );
+        final detail = session == null
+            ? const Center(child: Text('选择或新建远程会话'))
+            : DshConversationPage(
+                key: ValueKey((link, session.id)),
+                connection: link,
+                session: session,
+                embedded: true,
+                onSessions: wide ? null : () => controller.select(null),
+              );
+        return wide
+            ? Row(
+                children: [
+                  SizedBox(
+                    width: constraints.maxWidth >= 1050 ? 320 : 284,
+                    child: sidebar,
+                  ),
+                  Expanded(child: detail),
+                ],
+              )
+            : session == null
+            ? SafeArea(top: false, child: sidebar)
+            : PopScope(
+                canPop: false,
+                onPopInvokedWithResult: (didPop, _) {
+                  if (!didPop) controller.select(null);
+                },
+                child: detail,
+              );
+      },
     );
   }
 }
@@ -199,10 +253,12 @@ class _SessionBrowser extends StatefulWidget {
     required this.connection,
     required this.host,
     required this.refresh,
+    required this.open,
   });
   final DshHostConnection connection;
   final HostState host;
   final Future<void> Function() refresh;
+  final ValueChanged<DshSession> open;
 
   @override
   State<_SessionBrowser> createState() => _SessionBrowserState();
@@ -211,18 +267,6 @@ class _SessionBrowser extends StatefulWidget {
 class _SessionBrowserState extends State<_SessionBrowser> {
   String _filter = '';
   bool _mutating = false;
-
-  Future<void> _open(DshSession session) async {
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        builder: (_) => DshConversationPage(
-          connection: widget.connection,
-          session: session,
-        ),
-      ),
-    );
-    if (mounted) await widget.refresh();
-  }
 
   Future<void> _run(Future<void> Function() action) async {
     if (_mutating) return;
@@ -243,7 +287,11 @@ class _SessionBrowserState extends State<_SessionBrowser> {
       'request': {if (cwd.isNotEmpty) 'cwd': cwd},
     });
     if (result case {'sessionId': final String id}) {
-      if (mounted) await _open(DshSession(id: id, title: '新会话'));
+      if (mounted) {
+        widget.open(
+          DshSession(id: id, title: '新会话', cwd: cwd.isEmpty ? null : cwd),
+        );
+      }
     } else {
       throw const DshException('主机没有返回新会话 ID。');
     }
@@ -307,12 +355,20 @@ class _SessionBrowserState extends State<_SessionBrowser> {
               ),
               IconButton(
                 tooltip: '刷新会话',
-                onPressed: host.busy ? null : widget.refresh,
+                onPressed: host.busy || host.reconnecting
+                    ? null
+                    : widget.refresh,
                 icon: const Icon(Icons.refresh),
               ),
               IconButton.filledTonal(
                 tooltip: '新建远程会话',
-                onPressed: _mutating ? null : _create,
+                onPressed:
+                    _mutating ||
+                        host.busy ||
+                        host.reconnecting ||
+                        host.error != null
+                    ? null
+                    : _create,
                 icon: const Icon(Icons.add),
               ),
             ],
@@ -335,32 +391,45 @@ class _SessionBrowserState extends State<_SessionBrowser> {
                   itemCount: sessions.length,
                   itemBuilder: (context, index) {
                     final session = sessions[index];
-                    return ListTile(
-                      leading: Icon(
-                        session.running
-                            ? Icons.play_circle_outline
-                            : Icons.chat_bubble_outline,
-                      ),
-                      title: Text(session.title),
-                      subtitle: session.workspace == null
-                          ? null
-                          : Text(session.workspace!),
-                      onTap: () => _open(session),
-                      trailing: PopupMenuButton<String>(
-                        tooltip: '会话操作',
-                        enabled: !_mutating,
-                        onSelected: (value) => _handle(value, session),
-                        itemBuilder: (_) => const [
-                          PopupMenuItem(value: 'rename', child: Text('重命名')),
-                          PopupMenuItem(value: 'fork', child: Text('派生会话')),
-                          PopupMenuItem(value: 'pin', child: Text('置顶')),
-                          PopupMenuItem(value: 'unpin', child: Text('取消置顶')),
-                          PopupMenuItem(value: 'archive', child: Text('归档')),
-                          PopupMenuItem(
-                            value: 'unarchive',
-                            child: Text('取消归档'),
-                          ),
-                        ],
+                    return Material(
+                      type: MaterialType.transparency,
+                      child: ListTile(
+                        leading: Icon(
+                          session.running
+                              ? Icons.play_circle_outline
+                              : Icons.chat_bubble_outline,
+                        ),
+                        title: Text(session.title),
+                        subtitle: session.workspace == null
+                            ? null
+                            : Text(session.workspace!),
+                        selected: host.activeId == session.id,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        selectedTileColor: Theme.of(context)
+                            .colorScheme
+                            .secondaryContainer,
+                        onTap: () => widget.open(session),
+                        trailing: PopupMenuButton<String>(
+                          tooltip: '会话操作',
+                          enabled:
+                              !_mutating &&
+                              !host.reconnecting &&
+                              host.error == null,
+                          onSelected: (value) => _handle(value, session),
+                          itemBuilder: (_) => const [
+                            PopupMenuItem(value: 'rename', child: Text('重命名')),
+                            PopupMenuItem(value: 'fork', child: Text('派生会话')),
+                            PopupMenuItem(value: 'pin', child: Text('置顶')),
+                            PopupMenuItem(value: 'unpin', child: Text('取消置顶')),
+                            PopupMenuItem(value: 'archive', child: Text('归档')),
+                            PopupMenuItem(
+                              value: 'unarchive',
+                              child: Text('取消归档'),
+                            ),
+                          ],
+                        ),
                       ),
                     );
                   },

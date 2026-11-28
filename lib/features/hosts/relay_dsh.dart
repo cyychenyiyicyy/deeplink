@@ -61,6 +61,162 @@ class RelayDshClient {
 
   final http.Client _http;
   final FlutterSecureStorage _secrets;
+  static const _lastHostKey = 'deeplink.relay.last-host';
+  static const _serverKey = 'deeplink.relay.recent-server';
+  final _restoring = <String, Future<RelayAccount?>>{};
+
+  String _loginKey(Uri server) =>
+      'deeplink.relay.signed-in.${dshBase64(utf8.encode(server.toString()))}';
+
+  Future<void> logout(String address) async {
+    await _secrets.delete(key: _loginKey(_server(address)));
+    await forgetLastHost();
+  }
+
+  Future<void> forgetLastHost() => _secrets.delete(key: _lastHostKey);
+  Future<String?> recentServer() => _secrets.read(key: _serverKey);
+
+  Future<void> rememberHost(RelayAccount account, RelayDevice host) =>
+      _secrets.write(
+        key: _lastHostKey,
+        value: jsonEncode({
+          'server': account.server.toString(),
+          'device': account._device,
+          'host': host.id,
+          'name': host.name,
+          'platform': host.platform,
+        }),
+      );
+
+  Future<Map?> _lastHost() async {
+    final saved = await _secrets.read(key: _lastHostKey);
+    if (saved == null) return null;
+    final data = jsonDecode(saved);
+    if (data is! Map ||
+        data['server'] is! String ||
+        data['host'] is! String ||
+        data['device'] is! String) {
+      return null;
+    }
+    return data;
+  }
+
+  Future<DshHostConnection?> restoreLastHost() async {
+    final data = await _lastHost();
+    if (data == null) return null;
+    final account = await restore(data['server'] as String);
+    if (account == null || account._device != data['device']) return null;
+    final host = account.devices
+        .where((item) => item.id == data['host'])
+        .firstOrNull;
+    if (host == null) throw const DshException('上次连接的主机已不在账号列表中。');
+    return connect(account, host, (_) async => false);
+  }
+
+  Future<DshHostConnection?> lastCachedHost() async {
+    final data = await _lastHost();
+    if (data == null) return null;
+    final server = _server(data['server'] as String);
+    final stored = await _secrets.read(key: _loginKey(server));
+    if (stored == null) return null;
+    final login = jsonDecode(stored);
+    if (login is! Map || login['device'] != data['device']) return null;
+    return DshHostConnection(
+      origin: server,
+      transport: 'DSH Remote · ${data['name'] ?? server.host}',
+      cacheIdentity: 'relay:${data['device']}:${data['host']}',
+      cachedOnly: true,
+      call: (_, _) async => throw const DshException('主机暂未连接。'),
+      watch: (_, _) => const Stream<Object?>.empty(),
+      close: () async {},
+      reconnect: () async =>
+          await restoreLastHost() ??
+          (throw const DshException('请重新登录。', retryable: false)),
+    );
+  }
+
+  Future<RelayAccount?> restore(String address) async {
+    final server = _server(address);
+    final key = _loginKey(server);
+    final operation = _restoring[key] ??= _restore(server, key);
+    try {
+      return await operation;
+    } finally {
+      if (identical(_restoring[key], operation)) _restoring.remove(key);
+    }
+  }
+
+  Future<RelayAccount?> _restore(Uri server, String key) async {
+    final saved = await _secrets.read(key: key);
+    if (saved == null) return null;
+    final data = jsonDecode(saved);
+    if (data is! Map ||
+        data['device'] is! String ||
+        data['seed'] is! String ||
+        data['access'] is! String ||
+        data['refresh'] is! String) {
+      return null;
+    }
+    final device = data['device'] as String;
+    final seed = data['seed'] as String;
+    var access = data['access'] as String;
+    List<RelayDevice> hosts;
+    try {
+      hosts = await _loadHosts(server, access);
+    } on _RelayHttpException catch (error) {
+      if (error.status != 401) rethrow;
+      final Map response;
+      try {
+        response = await _request(
+          server,
+          '/api/v1/auth/refresh',
+          body: {'deviceId': device, 'refreshToken': data['refresh']},
+        );
+      } on _RelayHttpException catch (error) {
+        if (error.status == 401 || error.status == 403) {
+          throw const DshException('登录已过期，请重新登录。', retryable: false);
+        }
+        rethrow;
+      }
+      if (response case {
+        'accessToken': final String next,
+        'refreshToken': final String refresh,
+      }) {
+        access = next;
+        if (await _secrets.read(key: key) != saved) return null;
+        await _saveLogin(server, device, seed, access, refresh);
+        hosts = await _loadHosts(server, access);
+      } else {
+        throw const DshException('服务器未能刷新登录状态。');
+      }
+    }
+    return RelayAccount._(
+      server,
+      access,
+      device,
+      await X25519().newKeyPairFromSeed(dshUnbase64(seed)),
+      hosts,
+    );
+  }
+
+  Future<void> _saveLogin(
+    Uri server,
+    String device,
+    String seed,
+    String access,
+    String refresh,
+  ) async {
+    await _secrets.write(
+      key: _loginKey(server),
+      value: jsonEncode({
+        'device': device,
+        'seed': seed,
+        'access': access,
+        'refresh': refresh,
+      }),
+    );
+    await _secrets.write(key: _serverKey, value: server.toString());
+  }
 
   Uri _server(String address) {
     final value = address.trim();
@@ -272,40 +428,54 @@ class RelayDshClient {
       },
     );
     if (response['accessToken'] case final String access) {
-      final hosts = <String, RelayDevice>{};
-      String? cursor;
-      for (var page = 0; page < 20; page++) {
-        final result = await _request(
+      if (response['refreshToken'] case final String refresh
+          when refresh.isNotEmpty) {
+        await _saveLogin(
           server,
-          '/api/v1/devices',
-          token: access,
-          query: {'limit': '100', 'cursor': ?cursor},
+          device,
+          dshBase64(await identity.extractPrivateKeyBytes()),
+          access,
+          refresh,
         );
-        if (result['items'] is! List) {
-          throw const DshException('Remote 服务没有返回设备列表。');
-        }
-        for (final row in result['items'] as List) {
-          if (row case {'role': 'host', 'deviceId': final String id}) {
-            hosts[id] = RelayDevice(
-              id,
-              row['name'] as String? ?? id,
-              row['platform'] as String? ?? '',
-            );
-          }
-        }
-        final next = result['nextCursor'];
-        if (next is! String || next.isEmpty || next == cursor) break;
-        cursor = next;
       }
       return RelayAccount._(
         server,
         access,
         device,
         identity,
-        hosts.values.toList(growable: false),
+        await _loadHosts(server, access),
       );
     }
     throw const DshException('DSH Remote 未返回有效的设备凭据。');
+  }
+
+  Future<List<RelayDevice>> _loadHosts(Uri server, String access) async {
+    final hosts = <String, RelayDevice>{};
+    String? cursor;
+    for (var page = 0; page < 20; page++) {
+      final result = await _request(
+        server,
+        '/api/v1/devices',
+        token: access,
+        query: {'limit': '100', 'cursor': ?cursor},
+      );
+      if (result['items'] is! List) {
+        throw const DshException('Remote 服务没有返回设备列表。');
+      }
+      for (final row in result['items'] as List) {
+        if (row case {'role': 'host', 'deviceId': final String id}) {
+          hosts[id] = RelayDevice(
+            id,
+            row['name'] as String? ?? id,
+            row['platform'] as String? ?? '',
+          );
+        }
+      }
+      final next = result['nextCursor'];
+      if (next is! String || next.isEmpty || next == cursor) break;
+      cursor = next;
+    }
+    return hosts.values.toList(growable: false);
   }
 
   Future<DshHostConnection> connect(
@@ -329,13 +499,13 @@ class RelayDshClient {
         'dsh.relay.host.${dshBase64(utf8.encode('${account.server}|${host.id}'))}';
     final known = await _secrets.read(key: pin);
     if (known != null && known != value) {
-      throw const DshException('主机公钥已变化，请核对主机身份。');
+      throw const DshException('主机公钥已变化，请核对主机身份。', retryable: false);
     }
     if (known == null &&
         !await trust(
           'SHA256:${dshBase64((await Sha256().hash(publicKey)).bytes)}',
         )) {
-      throw const DshException('未确认主机身份。');
+      throw const DshException('未确认主机身份。', retryable: false);
     }
     final link = _RelayLink(account, host);
     try {
@@ -344,6 +514,15 @@ class RelayDshClient {
       return DshHostConnection(
         origin: account.server,
         transport: 'DSH Remote · ${host.name}',
+        cacheIdentity: 'relay:${account._device}:${host.id}',
+        closed: link.closed,
+        reconnect: () async {
+          final current = await restore(account.server.toString()) ?? account;
+          if (current._device != account._device) {
+            throw const DshException('当前登录账号已更换。', retryable: false);
+          }
+          return connect(current, host, (_) async => false);
+        },
         call: (method, args) async => unwrapDshResult(
           await link.rpc('harness.remote.call', {
             'endpoint': method,
@@ -431,6 +610,8 @@ class _RelayLink {
   late String _connection;
   late NoiseTransport _noise;
   bool _closed = false;
+  final _closedSignal = Completer<void>();
+  Future<void> get closed => _closedSignal.future;
   int _sent = 0;
   int _received = -1;
   int _fragmentId = 1;
@@ -726,6 +907,7 @@ class _RelayLink {
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    _closedSignal.complete();
     for (final item in _pending.values) {
       item.completeError(const DshException('DSH Remote 连接已关闭。'));
     }

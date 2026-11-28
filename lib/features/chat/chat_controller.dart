@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/app_services.dart';
 import '../models/model_catalog.dart';
+import '../search/web_search.dart';
 import 'chat_models.dart';
 import 'model_api_client.dart';
 
@@ -168,6 +169,11 @@ class ChatController extends AsyncNotifier<ChatState> {
     unawaited(_update(session.copyWith(effort: effort)));
   }
 
+  void toggleWebSearch() {
+    final session = state.requireValue.active;
+    unawaited(_update(session.copyWith(searchEnabled: !session.searchEnabled)));
+  }
+
   Future<bool> saveProvider(ModelEndpoint endpoint, String input) async {
     final previous = _accounts[endpoint.id];
     final key =
@@ -309,6 +315,64 @@ class ChatController extends AsyncNotifier<ChatState> {
         throw const ChatApiException('请先在设置中连接模型供应商。');
       }
       if (!abort.isCompleted) {
+        String? evidence;
+        if (session.searchEnabled) {
+          final backend = await ref.read(searchPreferencesProvider.future);
+          final prompt = requestMessages.last.text
+              .replaceAll(RegExp(r'\s+'), ' ')
+              .trim();
+          final query = prompt.characters.take(400).toString();
+          if (!abort.isCompleted && ref.mounted) {
+            reply = reply.copyWith(
+              search: SearchActivity(
+                backend: backend,
+                query: query,
+                running: true,
+              ),
+            );
+            liveSession = _sessionById(session.id)
+                .copyWith(messages: [...requestMessages, reply]);
+            unawaited(_update(liveSession, persist: false));
+            try {
+              final key = await switch (backend) {
+                SearchBackend.exa => Future<String?>.value(),
+                SearchBackend.tavily =>
+                  ref.read(searchPreferencesProvider.notifier).tavilyKey(),
+                SearchBackend.deepseek => Future.value(
+                  _accounts['deepseek']?.key,
+                ),
+              };
+              final sources = await ref
+                  .read(webSearchProvider)
+                  .search(backend, query, key: key, abort: abort.future);
+              reply = reply.copyWith(
+                search: SearchActivity(
+                  backend: backend,
+                  query: query,
+                  sources: sources,
+                ),
+              );
+              if (sources.isNotEmpty) evidence = formatSearchEvidence(sources);
+            } catch (error) {
+              reply = reply.copyWith(
+                search: SearchActivity(
+                  backend: backend,
+                  query: query,
+                  error: abort.isCompleted
+                      ? '搜索已停止'
+                      : error is SearchException
+                      ? error.message
+                      : '搜索暂时不可用',
+                ),
+              );
+            }
+            if (ref.mounted) {
+              liveSession = _sessionById(session.id)
+                  .copyWith(messages: [...requestMessages, reply]);
+              unawaited(_update(liveSession, persist: false));
+            }
+          }
+        }
         final model = current.models
             .where((item) => item.id == session.modelId)
             .firstOrNull;
@@ -316,15 +380,19 @@ class ChatController extends AsyncNotifier<ChatState> {
             ? ThinkingEffort.none
             : session.effort;
         var lastSave = DateTime.now();
-        await for (final delta in client.streamReply(
-          key: account.key,
-          endpoint: account.connection.endpoint,
-          sessionId: session.id,
-          modelId: session.modelId,
-          effort: effort,
-          messages: _context(requestMessages),
-          abort: abort.future,
-        )) {
+        final stream = abort.isCompleted
+            ? const Stream<ChatDelta>.empty()
+            : client.streamReply(
+                key: account.key,
+                endpoint: account.connection.endpoint,
+                sessionId: session.id,
+                searchEvidence: evidence,
+                modelId: session.modelId,
+                effort: effort,
+                messages: _context(requestMessages),
+                abort: abort.future,
+              );
+        await for (final delta in stream) {
           if (!ref.mounted || abort.isCompleted) break;
           reply = reply.copyWith(
             text: reply.text + delta.text,

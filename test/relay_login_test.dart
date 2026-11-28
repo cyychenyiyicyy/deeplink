@@ -131,4 +131,67 @@ void main() {
       throwsA(isA<DshException>()),
     );
   });
+
+  test(
+    'relay login restores and refreshes a rotated session without a password',
+    () async {
+      FlutterSecureStorage.setMockInitialValues({});
+      const storage = FlutterSecureStorage();
+      var refreshes = 0;
+      String? deviceId;
+      var expired = false;
+      final client = MockClient((request) async {
+        switch (request.url.path) {
+          case '/base/api/v1/auth/login':
+            return http.Response('{"token":"account-token"}', 200);
+          case '/base/api/v1/devices/register':
+            deviceId =
+                (jsonDecode(request.body) as Map)['device']['deviceId']
+                    as String;
+            return http.Response(
+              '{"accessToken":"old-access","refreshToken":"old-refresh"}',
+              200,
+            );
+          case '/base/api/v1/auth/refresh':
+            refreshes++;
+            expect(jsonDecode(request.body), {
+              'deviceId': deviceId,
+              'refreshToken': 'old-refresh',
+            });
+            return http.Response(
+              '{"accessToken":"new-access","refreshToken":"new-refresh"}',
+              200,
+            );
+          case '/base/api/v1/devices':
+            if (expired &&
+                request.headers['authorization'] == 'Bearer old-access') {
+              return http.Response('{}', 401);
+            }
+            return http.Response(
+              '{"items":[{"role":"host","deviceId":"host-1","name":"Test Host"}]}',
+              200,
+            );
+          default:
+            throw StateError('Unexpected endpoint ${request.url.path}');
+        }
+      });
+      final initial = RelayDshClient(client, storage);
+      final account = await initial.login(
+        server,
+        'tester@example.test',
+        'synthetic',
+      );
+      await initial.rememberHost(account, account.devices.single);
+      expired = true;
+      final relaunch = RelayDshClient(client, storage);
+      expect((await relaunch.lastCachedHost())?.cachedOnly, isTrue);
+      expect(await relaunch.recentServer(), server);
+      expect((await relaunch.restore(server))?.devices.single.id, 'host-1');
+      expect((await relaunch.restore(server))?.devices.single.id, 'host-1');
+      expect(refreshes, 1);
+      await relaunch.logout(server);
+      expect(await relaunch.restore(server), isNull);
+      expect(await relaunch.lastCachedHost(), isNull);
+    },
+  );
 }

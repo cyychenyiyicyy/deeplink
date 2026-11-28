@@ -61,13 +61,18 @@ class SshDshClient {
       config.port,
       timeout: _timeout,
     );
+    (String, String)? trustedKey;
     final client = SSHClient(
       socket,
       username: config.user,
       identities: identities,
       onPasswordRequest: config.password.isEmpty ? null : () => config.password,
-      onVerifyHostKey: (type, fingerprint) =>
-          verifyHost(type, utf8.decode(fingerprint)),
+      onVerifyHostKey: (type, fingerprint) async {
+        final value = utf8.decode(fingerprint);
+        final trusted = await verifyHost(type, value);
+        if (trusted) trustedKey = (type, value);
+        return trusted;
+      },
       handshakeTimeout: const Duration(seconds: 90),
       authTimeout: _timeout,
     );
@@ -121,6 +126,13 @@ class SshDshClient {
         upstream: remote,
         launchToken: token,
         onClose: close,
+        closeSignal: client.done,
+        cacheIdentity:
+            'ssh:${config.user}:${config.launch ? 'launch' : config.webPort}',
+        reconnect: () => connect(
+          config,
+          (type, fingerprint) async => (type, fingerprint) == trustedKey,
+        ),
       );
     } catch (_) {
       await close();

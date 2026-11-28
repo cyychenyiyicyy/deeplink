@@ -4,6 +4,8 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/model_picker_page.dart';
+import '../messages/message_content.dart';
+import '../search/search_widgets.dart';
 import 'chat_controller.dart';
 import 'chat_models.dart';
 
@@ -183,31 +185,34 @@ class _HistoryState extends State<_History> {
                           horizontal: 8,
                           vertical: 2,
                         ),
-                        child: ListTile(
-                          dense: true,
-                          selected: session.id == widget.activeId,
-                          selectedTileColor: Theme.of(context)
-                              .colorScheme
-                              .secondaryContainer,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
+                        child: Material(
+                          type: MaterialType.transparency,
+                          child: ListTile(
+                            dense: true,
+                            selected: session.id == widget.activeId,
+                            selectedTileColor: Theme.of(context)
+                                .colorScheme
+                                .secondaryContainer,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            title: Text(
+                              session.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            trailing:
+                                session.messages.lastOrNull?.status ==
+                                    ReplyStatus.generating
+                                ? const SizedBox.square(
+                                    dimension: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : null,
+                            onTap: () => widget.onSelect(session.id),
                           ),
-                          title: Text(
-                            session.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          trailing:
-                              session.messages.lastOrNull?.status ==
-                                  ReplyStatus.generating
-                              ? const SizedBox.square(
-                                  dimension: 14,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : null,
-                          onTap: () => widget.onSelect(session.id),
                         ),
                       );
                     },
@@ -372,6 +377,18 @@ class _ChatConversationState extends ConsumerState<_ChatConversation> {
                                       ? null
                                       : () => showModelControls(context),
                                 ),
+                                FilterChip(
+                                  avatar: const Icon(
+                                    Icons.travel_explore,
+                                    size: 16,
+                                  ),
+                                  label: const Text('联网'),
+                                  tooltip: '发送消息时联网搜索',
+                                  selected: session.searchEnabled,
+                                  onSelected: generating
+                                      ? null
+                                      : (_) => controller.toggleWebSearch(),
+                                ),
                               ],
                             ),
                           ),
@@ -424,7 +441,6 @@ class _MessageTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final body = theme.textTheme.bodyLarge?.copyWith(height: 1.55);
     if (message.role == MessageRole.user) {
       return Align(
         alignment: Alignment.centerRight,
@@ -437,9 +453,9 @@ class _MessageTile extends StatelessWidget {
             ),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-              child: SelectableText(
+              child: MessageContent(
                 message.text,
-                style: body?.copyWith(color: scheme.onSecondaryContainer),
+                color: scheme.onSecondaryContainer,
               ),
             ),
           ),
@@ -447,7 +463,8 @@ class _MessageTile extends StatelessWidget {
       );
     }
     final status = switch (message.status) {
-      ReplyStatus.generating => message.text.isEmpty ? '正在生成…' : '',
+      ReplyStatus.generating =>
+        message.text.isEmpty && message.search?.running != true ? '正在生成…' : '',
       ReplyStatus.stopped => '已停止生成',
       ReplyStatus.failed => message.error,
       ReplyStatus.complete => '',
@@ -462,15 +479,19 @@ class _MessageTile extends StatelessWidget {
             style: theme.textTheme.labelLarge?.copyWith(color: scheme.primary),
           ),
           const SizedBox(height: 6),
+          if (message.search case final search?) SearchActivityCard(search),
           if (message.reasoning.isNotEmpty)
-            ExpansionTile(
-              tilePadding: EdgeInsets.zero,
-              childrenPadding: const EdgeInsets.only(bottom: 10),
-              title: const Text('思考过程'),
-              children: [SelectableText(message.reasoning)],
+            MessageReasoning(
+              message.reasoning,
+              streaming:
+                  message.status == ReplyStatus.generating &&
+                  message.text.isEmpty,
             ),
           if (message.text.isNotEmpty)
-            SelectableText(message.text, style: body),
+            MessageContent(
+              message.text,
+              streaming: message.status == ReplyStatus.generating,
+            ),
           if (status.isNotEmpty)
             Text(
               status,

@@ -53,7 +53,49 @@ class _HostConnectionPageState extends ConsumerState<HostConnectionPage> {
   void initState() {
     super.initState();
     if (widget.kind == HostConnectionKind.relay) {
-      unawaited(_loadProviders());
+      unawaited(_restoreLogin());
+    }
+  }
+
+  Future<void> _restoreLogin() async {
+    setState(() => _busy = true);
+    try {
+      final relay = ref.read(relayDshProvider);
+      final saved = await relay.recentServer();
+      if (!mounted) return;
+      if (saved != null) _address.text = saved;
+      final server = _address.text;
+      final account = await relay.restore(server);
+      if (mounted && _address.text == server && account != null) {
+        setState(() => _account = account);
+      }
+    } catch (error) {
+      _setError(error);
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+        if (_account == null) unawaited(_loadProviders());
+      }
+    }
+  }
+
+  Future<void> _logout() async {
+    final account = _account;
+    if (account == null) return;
+    setState(() => _busy = true);
+    try {
+      await ref.read(relayDshProvider).logout(account.server.toString());
+      if (mounted) {
+        setState(() {
+          _account = null;
+          _error = null;
+        });
+        unawaited(_loadProviders());
+      }
+    } catch (error) {
+      _setError(error);
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -242,6 +284,17 @@ class _HostConnectionPageState extends ConsumerState<HostConnectionPage> {
               ),
       };
       if (mounted) {
+        if (relayHost != null) {
+          try {
+            await ref.read(relayDshProvider).rememberHost(_account!, relayHost);
+          } catch (_) {
+            // A storage failure should not discard the current connection.
+          }
+        }
+        if (!mounted) {
+          await connection.close();
+          return;
+        }
         Navigator.of(context).pop(connection);
       } else {
         await connection.close();
@@ -326,13 +379,8 @@ class _HostConnectionPageState extends ConsumerState<HostConnectionPage> {
                       onTap: _busy ? null : () => _run(relayHost: device),
                     ),
                   TextButton(
-                    onPressed: _busy
-                        ? null
-                        : () => setState(() {
-                            _account = null;
-                            _error = null;
-                          }),
-                    child: const Text('重新登录'),
+                    onPressed: _busy ? null : _logout,
+                    child: const Text('退出登录'),
                   ),
                 ] else ...[
                   Text(kind.subtitle),

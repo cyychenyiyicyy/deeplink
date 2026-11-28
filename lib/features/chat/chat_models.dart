@@ -1,3 +1,5 @@
+import '../search/web_search.dart';
+
 enum MessageRole { user, assistant }
 
 enum ReplyStatus { complete, generating, stopped, failed }
@@ -154,6 +156,7 @@ class ChatMessage {
     this.reasoning = '',
     this.status = ReplyStatus.complete,
     this.error = '',
+    this.search,
   });
 
   final MessageRole role;
@@ -161,12 +164,14 @@ class ChatMessage {
   final String reasoning;
   final ReplyStatus status;
   final String error;
+  final SearchActivity? search;
 
   ChatMessage copyWith({
     String? text,
     String? reasoning,
     ReplyStatus? status,
     String? error,
+    SearchActivity? search,
   }) {
     return ChatMessage(
       role: role,
@@ -174,6 +179,7 @@ class ChatMessage {
       reasoning: reasoning ?? this.reasoning,
       status: status ?? this.status,
       error: error ?? this.error,
+      search: search ?? this.search,
     );
   }
 
@@ -185,6 +191,7 @@ class ChatMessage {
       reasoning: json['reasoning'] as String? ?? '',
       status: status == ReplyStatus.generating ? ReplyStatus.stopped : status,
       error: json['error'] as String? ?? '',
+      search: SearchActivity.parse(json['search']),
     );
   }
 
@@ -194,6 +201,7 @@ class ChatMessage {
     'reasoning': reasoning,
     'status': status.name,
     'error': error,
+    if (search != null) 'search': search!.toJson(),
   };
 }
 
@@ -206,6 +214,7 @@ class ChatSession {
     this.modelId = 'deepseek-flash',
     this.effort = ThinkingEffort.none,
     this.draft = '',
+    this.searchEnabled = false,
     this.messages = const [],
   });
 
@@ -216,6 +225,7 @@ class ChatSession {
   final String modelId;
   final ThinkingEffort effort;
   final String draft;
+  final bool searchEnabled;
   final List<ChatMessage> messages;
 
   ChatSession copyWith({
@@ -225,6 +235,7 @@ class ChatSession {
     String? modelId,
     ThinkingEffort? effort,
     String? draft,
+    bool? searchEnabled,
     List<ChatMessage>? messages,
   }) {
     return ChatSession(
@@ -235,6 +246,7 @@ class ChatSession {
       modelId: modelId ?? this.modelId,
       effort: effort ?? this.effort,
       draft: draft ?? this.draft,
+      searchEnabled: searchEnabled ?? this.searchEnabled,
       messages: messages ?? this.messages,
     );
   }

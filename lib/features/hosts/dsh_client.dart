@@ -6,8 +6,9 @@ import 'dart:math';
 import 'package:http/http.dart' as http;
 
 class DshException implements Exception {
-  const DshException(this.message);
+  const DshException(this.message, {this.retryable = true});
   final String message;
+  final bool retryable;
 }
 
 String dshRequestId({bool device = false}) {
@@ -33,6 +34,7 @@ class DshSession {
     required this.title,
     this.workspace,
     this.parent,
+    this.cwd,
     this.running = false,
   });
 
@@ -40,7 +42,16 @@ class DshSession {
   final String title;
   final String? workspace;
   final String? parent;
+  final String? cwd;
   final bool running;
+
+  Map<String, Object?> toCache() => {
+    'sessionId': id,
+    'title': title,
+    'workspaceId': workspace,
+    'parentSessionId': parent,
+    'cwd': cwd,
+  };
 
   Map<String, Object?> get address => parent == null
       ? {'kind': 'session', 'sessionId': id}
@@ -68,6 +79,7 @@ class DshSession {
       title: title ?? '未命名会话',
       workspace: workspace,
       parent: _text(value['parentSessionId']),
+      cwd: (values is Map ? _text(values['cwd']) : null) ?? _text(value['cwd']),
       running: value['running'] == true,
     );
   }
@@ -102,6 +114,10 @@ class DshHostConnection {
     required this.call,
     required this.watch,
     required this.close,
+    this.cacheIdentity = '',
+    this.reconnect,
+    this.closed,
+    this.cachedOnly = false,
   });
 
   final Uri origin;
@@ -111,6 +127,12 @@ class DshHostConnection {
   final Stream<Object?> Function(String endpoint, Map<String, Object?> args)
   watch;
   final Future<void> Function() close;
+  final String cacheIdentity;
+  final Future<DshHostConnection> Function()? reconnect;
+  final Future<void>? closed;
+  final bool cachedOnly;
+
+  String get cacheScope => '${origin.toString()}|$cacheIdentity';
 
   Future<List<DshWorkspace>> workspaces() async {
     final frame = await watch(
@@ -187,6 +209,7 @@ class DshClient {
       gateway: origin,
       display: origin,
       launchToken: launchToken,
+      reconnect: () => connect(address: address, launchToken: launchToken),
     );
   }
 
@@ -196,6 +219,9 @@ class DshClient {
     required String launchToken,
     Uri? upstream,
     Future<void> Function()? onClose,
+    String cacheIdentity = '',
+    Future<DshHostConnection> Function()? reconnect,
+    Future<void>? closeSignal,
   }) async {
     final token = launchToken.trim();
     if (token.isEmpty || token.length > 2048 || token.contains(RegExp(r'\s'))) {
@@ -223,6 +249,9 @@ class DshClient {
     return DshHostConnection(
       origin: display,
       transport: upstream == null ? 'HTTPS 网关' : 'SSH 主机',
+      cacheIdentity: cacheIdentity,
+      reconnect: reconnect,
+      closed: closeSignal,
       call: (method, args) {
         if (closed) throw const DshException('主机连接已断开。');
         return _call(gateway, headers, method, args);
@@ -237,6 +266,7 @@ class DshClient {
           url.toString(),
           headers: headers,
         ).timeout(const Duration(seconds: 20));
+        socket.pingInterval = const Duration(seconds: 25);
         final id = dshRequestId();
         try {
           if (closed) return;

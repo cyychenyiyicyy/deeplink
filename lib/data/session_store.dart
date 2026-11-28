@@ -20,14 +20,15 @@ class SessionStore extends GeneratedDatabase {
   });
 
   @override
-  int get schemaVersion => 2;
+  int get schemaVersion => 3;
 
   @override
   Iterable<TableInfo<Table, Object?>> get allTables => const [];
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
-    onCreate: (_) => customStatement('''
+    onCreate: (_) async {
+      await customStatement('''
     CREATE TABLE conversations (
       id TEXT PRIMARY KEY NOT NULL,
       title TEXT NOT NULL,
@@ -35,18 +36,77 @@ class SessionStore extends GeneratedDatabase {
       model_id TEXT NOT NULL,
       effort TEXT NOT NULL,
       draft TEXT NOT NULL,
+      search_enabled INTEGER NOT NULL DEFAULT 0,
       updated_at INTEGER NOT NULL,
       messages TEXT NOT NULL
     )
-  '''),
+  ''');
+      await _createRemoteCache();
+    },
     onUpgrade: (_, from, to) async {
       if (from < 2) {
         await customStatement(
           "ALTER TABLE conversations ADD COLUMN provider_id TEXT NOT NULL DEFAULT 'deepseek'",
         );
       }
+      if (from < 3) {
+        await customStatement(
+          'ALTER TABLE conversations ADD COLUMN search_enabled INTEGER NOT NULL DEFAULT 0',
+        );
+        await _createRemoteCache();
+      }
     },
   );
+
+  Future<void> _createRemoteCache() => customStatement('''
+    CREATE TABLE remote_cache (
+      scope TEXT NOT NULL,
+      entry TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      updated INTEGER NOT NULL,
+      PRIMARY KEY (scope, entry)
+    )
+  ''');
+
+  Future<Map?> readRemoteCache(String scope, String entry) async {
+    final row = await customSelect(
+      'SELECT payload FROM remote_cache WHERE scope = ? AND entry = ?',
+      variables: [Variable.withString(scope), Variable.withString(entry)],
+    ).getSingleOrNull();
+    if (row == null) return null;
+    final data = jsonDecode(row.read<String>('payload'));
+    return data is Map ? data : null;
+  }
+
+  Future<void> saveRemoteCache(
+    String scope,
+    String entry,
+    Map<String, Object?> data,
+  ) async {
+    final json = jsonEncode(data);
+    if (json.length > 1800000) return;
+    await transaction(() async {
+      await customStatement(
+        '''
+        INSERT INTO remote_cache(scope,entry,payload,updated) VALUES (?, ?, ?, ?)
+        ON CONFLICT(scope,entry) DO UPDATE SET payload=excluded.payload,updated=excluded.updated
+      ''',
+        [scope, entry, json, DateTime.now().millisecondsSinceEpoch],
+      );
+      await customStatement('''
+        DELETE FROM remote_cache WHERE rowid IN (
+          SELECT rowid FROM remote_cache ORDER BY updated DESC,rowid DESC LIMIT -1 OFFSET 96
+        )
+      ''');
+    });
+  }
+
+  Future<int> remoteCacheCount() async => (await customSelect(
+    'SELECT COUNT(*) AS total FROM remote_cache',
+  ).getSingle()).read<int>('total');
+
+  Future<void> clearRemoteCache() =>
+      customStatement('DELETE FROM remote_cache');
 
   Future<List<ChatSession>> readSessions() async {
     final rows = await customSelect(
@@ -61,6 +121,7 @@ class SessionStore extends GeneratedDatabase {
           modelId: row.read<String>('model_id'),
           effort: ThinkingEffort.values.byName(row.read<String>('effort')),
           draft: row.read<String>('draft'),
+          searchEnabled: row.read<int>('search_enabled') == 1,
           updatedAt: DateTime.fromMillisecondsSinceEpoch(
             row.read<int>('updated_at'),
           ),
@@ -75,11 +136,11 @@ class SessionStore extends GeneratedDatabase {
 
   Future<void> saveSession(ChatSession session) => customStatement(
     '''
-    INSERT INTO conversations (id, title, provider_id, model_id, effort, draft, updated_at, messages)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO conversations (id, title, provider_id, model_id, effort, draft, search_enabled, updated_at, messages)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       title = excluded.title, provider_id = excluded.provider_id, model_id = excluded.model_id, effort = excluded.effort,
-      draft = excluded.draft, updated_at = excluded.updated_at, messages = excluded.messages
+      draft = excluded.draft, search_enabled = excluded.search_enabled, updated_at = excluded.updated_at, messages = excluded.messages
   ''',
     [
       session.id,
@@ -88,6 +149,7 @@ class SessionStore extends GeneratedDatabase {
       session.modelId,
       session.effort.name,
       session.draft,
+      session.searchEnabled ? 1 : 0,
       session.updatedAt.millisecondsSinceEpoch,
       jsonEncode([for (final message in session.messages) message.toJson()]),
     ],
