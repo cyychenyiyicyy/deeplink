@@ -16,7 +16,7 @@
 
 ## 安装测试版
 
-系统要求为 Android 9（API 28）或更高版本。打开 [Android CI](https://github.com/cyychenyiyicyy/deeplink/actions/workflows/android.yml)，选择最近一次成功运行，在 **Artifacts** 下载 `Deeplink-android-debug`。解压后安装 `app-debug.apk`。
+系统要求为 Android 9（API 28）或更高版本。打开 [最新 Release](https://github.com/cyychenyiyicyy/deeplink/releases/latest)，在 Assets 下载 `.apk` 安装。`main` 分支的测试构建可以从 [Android CI](https://github.com/cyychenyiyicyy/deeplink/actions/workflows/android.yml) 下载。
 
 ## 快速开始
 
@@ -48,7 +48,9 @@ flutter test
 flutter build apk --debug
 ```
 
-[Android CI 工作流](.github/workflows/android.yml) 在推送到 `main`、提出 Pull Request 或手动触发时运行。检查和测试通过后，上传调试 APK。
+[Android CI 工作流](.github/workflows/android.yml) 在推送到 `main`、提出 Pull Request、推送版本标签或手动触发时运行。`main` 和版本标签使用固定证书签名，Pull Request 生成调试包。推送与 `pubspec.yaml` 版本匹配的 `v*` 标签后，Actions 会检查证书并自动发布 APK 和 SHA-256 到 GitHub Releases。
+
+从 `v0.1.0` 调试签名过渡到固定签名时，Android 会将它们视为不同签名的安装包。后续使用同一证书签发的版本可直接覆盖升级。
 
 ## 项目结构
 

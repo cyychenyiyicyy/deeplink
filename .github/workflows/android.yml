@@ -3,6 +3,7 @@ name: Android CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -16,6 +17,7 @@ jobs:
     env:
       FLUTTER_VERSION: '3.50.1'
       DASH__SUPPRESS_ANALYTICS: 'true'
+      SIGNED_BUILD: ${{ github.ref_type == 'tag' || github.ref == 'refs/heads/main' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -42,12 +44,80 @@ jobs:
       - name: Run tests
         run: flutter test --no-pub
 
+      - name: Check release version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version: \([^+]*\).*/\1/p' pubspec.yaml)
+          test "$GITHUB_REF_NAME" = "v$version"
+
       - name: Build Android debug APK
+        if: env.SIGNED_BUILD != 'true'
         run: flutter build apk --debug --no-pub
 
       - uses: actions/upload-artifact@v7
+        if: env.SIGNED_BUILD != 'true'
         with:
           name: Deeplink-android-debug
           path: build/app/outputs/flutter-apk/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Build and verify signed Android APK
+        if: env.SIGNED_BUILD == 'true'
+        env:
+          DEEPLINK_ANDROID_KEYSTORE_BASE64: ${{ secrets.DEEPLINK_ANDROID_KEYSTORE_BASE64 }}
+          DEEPLINK_ANDROID_STORE_PASSWORD: ${{ secrets.DEEPLINK_ANDROID_STORE_PASSWORD }}
+        run: |
+          test -n "$DEEPLINK_ANDROID_KEYSTORE_BASE64"
+          test -n "$DEEPLINK_ANDROID_STORE_PASSWORD"
+          export DEEPLINK_ANDROID_KEYSTORE="$RUNNER_TEMP/deeplink-release.p12"
+          umask 077
+          printf '%s' "$DEEPLINK_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$DEEPLINK_ANDROID_KEYSTORE"
+          trap 'rm -f -- "$DEEPLINK_ANDROID_KEYSTORE"' EXIT
+          unset DEEPLINK_ANDROID_KEYSTORE_BASE64
+          flutter build apk --release --no-pub
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          test -x "$apksigner"
+          certificate=$("$apksigner" verify --print-certs "$apk" | awk -F ': ' '/Signer #1 certificate SHA-256 digest/ { print $2 }')
+          expected=$(tr -d '\r\n' < android/signing-certificate.sha256)
+          test "$certificate" = "$expected"
+          mkdir -p build/distribution
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            name="Deeplink-$GITHUB_REF_NAME-android.apk"
+          else
+            name=Deeplink-android.apk
+          fi
+          cp "$apk" "build/distribution/$name"
+          (cd build/distribution && sha256sum "$name" > "$name.sha256")
+
+      - uses: actions/upload-artifact@v7
+        if: env.SIGNED_BUILD == 'true'
+        with:
+          name: Deeplink-android-signed
+          path: build/distribution/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: test-and-build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: Deeplink-android-signed
+          path: distribution
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd distribution
+          apk="Deeplink-$GITHUB_REF_NAME-android.apk"
+          sha256sum --check "$apk.sha256"
+          gh release create "$GITHUB_REF_NAME" "$apk" "$apk.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --latest \
+            --title "Deeplink $GITHUB_REF_NAME"

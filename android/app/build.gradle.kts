@@ -26,11 +26,21 @@ android {
         versionName = flutter.versionName
     }
 
+    val releaseKeystore = providers.environmentVariable("DEEPLINK_ANDROID_KEYSTORE").orNull
+    val releasePassword = providers.environmentVariable("DEEPLINK_ANDROID_STORE_PASSWORD").orNull
+    if (releaseKeystore != null && releasePassword != null) {
+        signingConfigs.create("deeplinkRelease") {
+            storeFile = file(releaseKeystore)
+            storeType = "PKCS12"
+            storePassword = releasePassword
+            keyAlias = "deeplink"
+            keyPassword = releasePassword
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("deeplinkRelease")
         }
     }
 }
