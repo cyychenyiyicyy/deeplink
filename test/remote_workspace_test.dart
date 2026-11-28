@@ -43,13 +43,28 @@ void main() {
     addTearDown(store.close);
     final traffic = StreamController<Object?>.broadcast();
     addTearDown(traffic.close);
+    final calls = <String>[];
     final link = DshHostConnection(
       origin: Uri.https('example.test'),
       transport: '示例主机',
       call: (endpoint, payload) async {
-        expect(endpoint, 'session/create');
-        expect(payload, {'request': {}});
-        return {'sessionId': 'created'};
+        calls.add(endpoint);
+        switch (endpoint) {
+          case 'session/create':
+            expect(payload, {'request': {}});
+            return {'sessionId': 'created'};
+          case 'session/prompt':
+            expect(payload['request'], containsPair('sessionId', 'created'));
+            return null;
+          case 'session/list':
+            return {
+              'items': [
+                {'sessionId': 'created', 'title': '新会话'},
+                {'sessionId': 'remote', 'title': '旧远程会话'},
+              ],
+            };
+        }
+        throw StateError('unexpected $endpoint');
       },
       watch: (_, _) async* {
         yield {'type': 'snapshot', 'records': [], 'hasMore': false};
@@ -78,12 +93,16 @@ void main() {
     expect(find.byType(NavigationRail), findsNothing);
     expect(find.byTooltip('返回主导航'), findsOneWidget);
     expect(find.text('旧远程会话'), findsOneWidget);
-    await tester.tap(find.byTooltip('新建远程会话'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
-    await tester.tap(find.text('确认'));
+    // 新对话不再问工作目录、也不预建会话。
+    await tester.tap(find.widgetWithText(FilledButton, '新对话'));
     await tester.pumpAndSettle();
-    expect(find.text('新会话'), findsWidgets);
+    expect(find.text('还没有创建会话'), findsOneWidget);
+    expect(calls, isEmpty);
+    await tester.enterText(find.byType(TextField).last, '你好');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+    await tester.pumpAndSettle();
+    expect(calls.take(2), ['session/create', 'session/prompt']);
     await tester.binding.setSurfaceSize(const Size(390, 740));
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('返回会话列表'));

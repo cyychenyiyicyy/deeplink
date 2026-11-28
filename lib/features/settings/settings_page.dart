@@ -9,6 +9,8 @@ import '../chat/model_api_client.dart';
 import '../models/model_catalog.dart';
 import '../search/search_widgets.dart';
 import '../hosts/host_cache_page.dart';
+import '../../data/ui_settings.dart';
+import '../../ui/deeplink_ui.dart';
 
 class SettingsPage extends ConsumerWidget {
   const SettingsPage({super.key});
@@ -46,8 +48,12 @@ class SettingsPage extends ConsumerWidget {
         child: ListView(
           padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
           children: [
-            Text('设置', style: theme.textTheme.headlineSmall),
-            const SizedBox(height: 18),
+            Text(
+              '设置',
+              style: theme.textTheme.headlineSmall?.copyWith(fontSize: 20),
+            ),
+            const SizedBox(height: 14),
+            const _TextScaleTile(),
             const SearchSettingsTile(),
             ListTile(
               leading: const Icon(Icons.storage_outlined),
@@ -109,6 +115,67 @@ class SettingsPage extends ConsumerWidget {
 
 String _protocolLabel(ModelProtocol protocol) =>
     protocol == ModelProtocol.anthropic ? 'Anthropic 兼容' : 'OpenAI 兼容';
+
+/// 对话字号：三档往上加，默认标准（正文 15）。
+class _TextScaleTile extends ConsumerWidget {
+  const _TextScaleTile();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final scale = ref.watch(chatTextScaleProvider).value ?? 1.0;
+    final size = DlType.chatBase * scale;
+    return ListTile(
+      leading: const Icon(Icons.format_size),
+      title: const Text('对话字号'),
+      subtitle: Text(
+        '${ChatTextScale.label(scale)} · 正文 ${size.toStringAsFixed(1)}',
+      ),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: () async {
+        final picked = await showModalBottomSheet<double>(
+          context: context,
+          showDragHandle: true,
+          builder: (sheet) => SafeArea(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      '对话字号',
+                      style: Theme.of(sheet).textTheme.titleSmall,
+                    ),
+                  ),
+                ),
+                for (final (value, label) in ChatTextScale.steps)
+                  ListTile(
+                    dense: true,
+                    leading: Icon(
+                      value == scale
+                          ? Icons.radio_button_checked
+                          : Icons.radio_button_off,
+                      size: 20,
+                    ),
+                    title: Text(label),
+                    subtitle: Text(
+                      '正文 ${(DlType.chatBase * value).toStringAsFixed(1)}',
+                    ),
+                    onTap: () => Navigator.of(sheet).pop(value),
+                  ),
+                const SizedBox(height: 8),
+              ],
+            ),
+          ),
+        );
+        if (picked != null && context.mounted) {
+          await ref.read(chatTextScaleProvider.notifier).save(picked);
+        }
+      },
+    );
+  }
+}
 
 class _ProviderDirectory extends ConsumerStatefulWidget {
   const _ProviderDirectory();

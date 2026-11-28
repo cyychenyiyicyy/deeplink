@@ -156,7 +156,7 @@ class ChatMessage {
     this.reasoning = '',
     this.status = ReplyStatus.complete,
     this.error = '',
-    this.search,
+    this.searches = const [],
   });
 
   final MessageRole role;
@@ -164,14 +164,14 @@ class ChatMessage {
   final String reasoning;
   final ReplyStatus status;
   final String error;
-  final SearchActivity? search;
+  final List<SearchActivity> searches;
 
   ChatMessage copyWith({
     String? text,
     String? reasoning,
     ReplyStatus? status,
     String? error,
-    SearchActivity? search,
+    List<SearchActivity>? searches,
   }) {
     return ChatMessage(
       role: role,
@@ -179,19 +179,22 @@ class ChatMessage {
       reasoning: reasoning ?? this.reasoning,
       status: status ?? this.status,
       error: error ?? this.error,
-      search: search ?? this.search,
+      searches: searches ?? this.searches,
     );
   }
 
   factory ChatMessage.fromJson(Map<String, dynamic> json) {
     final status = ReplyStatus.values.byName(json['status'] as String);
+    final searches = json['searches'];
     return ChatMessage(
       role: MessageRole.values.byName(json['role'] as String),
       text: json['text'] as String,
       reasoning: json['reasoning'] as String? ?? '',
       status: status == ReplyStatus.generating ? ReplyStatus.stopped : status,
       error: json['error'] as String? ?? '',
-      search: SearchActivity.parse(json['search']),
+      searches: searches is List
+          ? searches.map(SearchActivity.parse).nonNulls.toList(growable: false)
+          : [?SearchActivity.parse(json['search'])],
     );
   }
 
@@ -201,7 +204,8 @@ class ChatMessage {
     'reasoning': reasoning,
     'status': status.name,
     'error': error,
-    if (search != null) 'search': search!.toJson(),
+    if (searches.isNotEmpty)
+      'searches': [for (final search in searches) search.toJson()],
   };
 }
 

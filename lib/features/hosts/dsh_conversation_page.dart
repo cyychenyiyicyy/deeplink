@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../ui/deeplink_ui.dart';
 import '../messages/message_content.dart';
 import 'dsh_client.dart';
 import 'dsh_timeline.dart';
@@ -12,19 +14,27 @@ import 'host_tools_page.dart';
 import 'host_ui.dart';
 import 'workspace_files.dart';
 
+/// 远程会话页。
+///
+/// `session == null` 时是「新对话」空态：输入框就在底部，发出去才建会话
+/// （照 dsh-Go：`session/create` → `session/prompt`）。
 class DshConversationPage extends ConsumerStatefulWidget {
   const DshConversationPage({
     super.key,
     required this.connection,
-    required this.session,
+    this.session,
     this.onSessions,
     this.embedded = false,
+    this.onCreated,
   });
 
   final DshHostConnection connection;
-  final DshSession session;
+  final DshSession? session;
   final VoidCallback? onSessions;
   final bool embedded;
+
+  /// 会话建好后回调（宿主控制器据此选中并刷新列表）。
+  final ValueChanged<DshSession>? onCreated;
 
   @override
   ConsumerState<DshConversationPage> createState() =>
@@ -33,6 +43,7 @@ class DshConversationPage extends ConsumerStatefulWidget {
 
 class _DshConversationPageState extends ConsumerState<DshConversationPage> {
   final _draft = TextEditingController();
+  final _scroll = ScrollController();
   final _timeline = DshTimeline();
   late final HostCache _cache;
   Timer? _cacheWrite;
@@ -46,14 +57,15 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
   bool _cached = false;
   bool _changed = false;
 
-  String get _entry => 'timeline:${widget.session.id}';
+  bool get _composing => widget.session == null;
+  String get _entry => 'timeline:${widget.session?.id ?? 'new'}';
   bool get _running => _timeline.running;
 
   @override
   void initState() {
     super.initState();
     _cache = ref.read(hostCacheProvider);
-    _timeline.running = widget.session.running;
+    _timeline.running = widget.session?.running ?? false;
     unawaited(_start());
   }
 
@@ -70,14 +82,16 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
         _cached = true;
       });
     }
-    if (!widget.connection.cachedOnly) {
-      _follow();
-    } else {
+    if (_composing || widget.connection.cachedOnly) {
       setState(() => _loading = false);
+      return;
     }
+    _follow();
   }
 
   void _follow() {
+    final session = widget.session;
+    if (session == null) return;
     final generation = ++_generation;
     unawaited(_subscription?.cancel());
     _snapshotTimeout?.cancel();
@@ -92,49 +106,47 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
       _reconnectHost();
     });
     _subscription = widget.connection
-        .follow(widget.session)
+        .follow(session)
         .listen(
           (frame) {
-            if (mounted && generation == _generation) {
-              setState(() {
-                if (frame case {
-                  'type': 'snapshot',
-                  'records': final List records,
-                }) {
-                  _snapshotTimeout?.cancel();
-                  final data = frame as Map;
-                  _timeline.snapshot(records, hasMore: data['hasMore'] == true);
-                  _cached = false;
-                  _loading = false;
-                  _error = null;
-                  _queueCache();
-                } else {
-                  final old = _timeline.latestSequence;
-                  _timeline.accept(frame);
-                  if (_timeline.latestSequence != old) _queueCache();
-                }
-              });
-            }
+            if (!mounted || generation != _generation) return;
+            setState(() {
+              if (frame case {
+                'type': 'snapshot',
+                'records': final List records,
+              }) {
+                _snapshotTimeout?.cancel();
+                final data = frame as Map;
+                _timeline.snapshot(records, hasMore: data['hasMore'] == true);
+                _cached = false;
+                _loading = false;
+                _error = null;
+                _queueCache();
+              } else {
+                final old = _timeline.latestSequence;
+                _timeline.accept(frame);
+                if (_timeline.latestSequence != old) _queueCache();
+                if (_timeline.running) _followBottom();
+              }
+            });
           },
           onError: (Object error) {
-            if (mounted && generation == _generation) {
-              _snapshotTimeout?.cancel();
-              setState(() {
-                _loading = false;
-                _error = hostError(error);
-              });
-              _reconnectHost();
-            }
+            if (!mounted || generation != _generation) return;
+            _snapshotTimeout?.cancel();
+            setState(() {
+              _loading = false;
+              _error = hostError(error);
+            });
+            _reconnectHost();
           },
           onDone: () {
-            if (mounted && generation == _generation) {
-              _snapshotTimeout?.cancel();
-              setState(() {
-                _loading = false;
-                _error ??= '会话连接已关闭。';
-              });
-              _reconnectHost();
-            }
+            if (!mounted || generation != _generation) return;
+            _snapshotTimeout?.cancel();
+            setState(() {
+              _loading = false;
+              _error ??= '会话连接已关闭。';
+            });
+            _reconnectHost();
           },
         );
   }
@@ -165,14 +177,27 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
     );
   }
 
+  void _followBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) return;
+      if (_scroll.offset > 120) return;
+      _scroll.animateTo(
+        0,
+        duration: DlMotion.of(context, DlMotion.standard),
+        curve: DlMotion.std,
+      );
+    });
+  }
+
   Future<void> _loadOlder() async {
+    final session = widget.session;
     final seq = _timeline.firstSequence;
-    if (seq == null || _paging) return;
+    if (session == null || seq == null || _paging) return;
     setState(() => _paging = true);
     try {
       final result = await widget.connection.call('session/page', {
         'request': {
-          'address': widget.session.address,
+          'address': session.address,
           'beforeSeq': seq,
           'throughSeq': _timeline.latestSequence,
           'maxMessages': 60,
@@ -195,18 +220,38 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
   }
 
   Future<void> _send({bool stop = false}) async {
+    if (_sending) return;
+    if (stop) {
+      final session = widget.session;
+      if (session == null) return;
+      setState(() => _sending = true);
+      try {
+        await widget.connection.stop(session);
+      } catch (error) {
+        if (mounted) showHostError(context, error);
+      } finally {
+        if (mounted) setState(() => _sending = false);
+      }
+      return;
+    }
     final text = _draft.text.trim();
-    if (_sending || (!stop && text.isEmpty)) return;
+    if (text.isEmpty) return;
     setState(() => _sending = true);
     try {
-      if (stop) {
-        await widget.connection.stop(widget.session);
-      } else {
-        await widget.connection.prompt(widget.session, text);
-        if (mounted && _draft.text.trim() == text) {
-          _draft.clear();
-          _queueCache();
-        }
+      var session = widget.session;
+      if (session == null) {
+        // 先建会话，再发消息；失败时输入框里的字原样留着，可以直接再点发送。
+        session = await widget.connection.createSession(cwd: _cwd);
+        await widget.connection.prompt(session, text);
+        if (!mounted) return;
+        _draft.clear();
+        widget.onCreated?.call(session);
+        return;
+      }
+      await widget.connection.prompt(session, text);
+      if (mounted && _draft.text.trim() == text) {
+        _draft.clear();
+        _queueCache();
       }
     } catch (error) {
       if (mounted) showHostError(context, error);
@@ -215,91 +260,58 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
     }
   }
 
+  String? get _cwd => widget.session?.cwd;
+
   @override
   void dispose() {
     _generation++;
     _flushCache();
     _snapshotTimeout?.cancel();
     unawaited(_subscription?.cancel());
+    _scroll.dispose();
     _draft.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final lines = _timeline.rows.toList().reversed.toList();
     final host = widget.embedded ? ref.watch(hostProvider) : null;
     final offline =
         widget.connection.cachedOnly ||
         host?.reconnecting == true ||
         host?.error != null ||
         _error != null;
+    final rows = _timeline.rows.toList();
     final more = _timeline.hasMore && _timeline.firstSequence != null;
     return Scaffold(
-      appBar: AppBar(
-        automaticallyImplyLeading: !widget.embedded,
-        leading: widget.onSessions == null
-            ? null
-            : IconButton(
-                tooltip: '返回会话列表',
-                onPressed: widget.onSessions,
-                icon: const Icon(Icons.arrow_back),
-              ),
-        title: Text(
-          widget.session.title,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
-        actions: [
-          IconButton(
-            tooltip: '后台任务',
-            icon: const Icon(Icons.receipt_long_outlined),
-            onPressed: offline
-                ? null
-                : () => Navigator.of(context).push<void>(
-                    MaterialPageRoute(
-                      builder: (_) => HostJobsPage(
-                        connection: widget.connection,
-                        session: widget.session,
-                      ),
-                    ),
-                  ),
-          ),
-          IconButton(
-            tooltip: '工作区文件',
-            icon: const Icon(Icons.folder_outlined),
-            onPressed: offline
-                ? null
-                : () => Navigator.of(context).push<void>(
-                    MaterialPageRoute(
-                      builder: (_) => DshFilesPage(
-                        connection: widget.connection,
-                        session: widget.session,
-                      ),
-                    ),
-                  ),
-          ),
-        ],
-      ),
+      appBar: _bar(offline, rows.isNotEmpty),
       body: SafeArea(
         top: false,
         child: Center(
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 840),
+            constraints: const BoxConstraints(maxWidth: DlSpace.readingWidth),
             child: Column(
               children: [
                 if (_loading || host?.reconnecting == true)
-                  const LinearProgressIndicator(),
+                  const LinearProgressIndicator(minHeight: 2),
                 if (_cached)
-                  const ListTile(dense: true, title: Text('正在显示本地历史')),
-                if (host?.reconnecting == true)
-                  ListTile(
-                    dense: true,
-                    title: Text('连接中断，正在重连（${host!.retry}/5）'),
-                  )
-                else if ((host?.error ?? _error) case final value?)
-                  ListTile(
-                    title: Text(value),
+                  _Banner(
+                    text: '正在显示本地历史',
+                    trailing: TextButton(
+                      onPressed: () {
+                        setState(() {
+                          _loading = true;
+                          _error = null;
+                        });
+                        _follow();
+                      },
+                      child: const Text('同步'),
+                    ),
+                  ),
+                if ((host?.error ?? _error) case final value?)
+                  _Banner(
+                    text: value,
+                    error: true,
                     trailing: TextButton(
                       onPressed: () {
                         if (widget.embedded) {
@@ -316,75 +328,336 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
                     ),
                   ),
                 Expanded(
-                  child: ListView.builder(
-                    reverse: true,
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    itemCount: lines.length + (more ? 1 : 0),
-                    itemBuilder: (context, index) {
-                      if (index == lines.length) {
-                        return TextButton(
-                          onPressed: _paging || offline ? null : _loadOlder,
-                          child: const Text('加载更早消息'),
-                        );
-                      }
-                      final line = lines[index];
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 8),
-                        key: ValueKey(line.id),
-                        child: _TimelineItem(
-                          line: line,
+                  child: _composing && rows.isEmpty
+                      ? _NewConversationHint(running: _sending)
+                      : _Messages(
+                          rows: rows,
+                          more: more,
+                          paging: _paging,
+                          offline: offline,
+                          controller: _scroll,
                           connection: widget.connection,
                           session: widget.session,
-                          offline: offline,
+                          onOlder: _loadOlder,
                         ),
-                      );
-                    },
-                  ),
                 ),
-                if (_running && !offline)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 16),
-                    child: LinearProgressIndicator(),
-                  ),
-                Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _draft,
-                          onChanged: (_) => _queueCache(),
-                          enabled: !offline,
-                          minLines: 1,
-                          maxLines: 4,
-                          decoration: const InputDecoration(
-                            hintText: '发送给远程主机',
-                            border: OutlineInputBorder(),
-                          ),
+                if (_running && !offline && !_composing)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      DlSpace.gutter,
+                      0,
+                      DlSpace.md,
+                      4,
+                    ),
+                    child: Row(
+                      children: [
+                        const DlStatusDot(size: 6),
+                        const SizedBox(width: 6),
+                        Text(
+                          '主机正在生成…',
+                          style: Theme.of(context).textTheme.labelSmall
+                              ?.copyWith(
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onSurfaceVariant,
+                              ),
                         ),
-                      ),
-                      const SizedBox(width: 6),
-                      if (_running)
-                        IconButton(
-                          tooltip: '停止生成',
-                          onPressed: _sending || offline
-                              ? null
-                              : () => _send(stop: true),
-                          icon: const Icon(Icons.stop),
-                        ),
-                      IconButton.filled(
-                        tooltip: _running ? '排队发送' : '发送',
-                        onPressed: _sending || offline ? null : _send,
-                        icon: const Icon(Icons.arrow_upward),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
+                _Composer(
+                  controller: _draft,
+                  enabled: !offline,
+                  sending: _sending,
+                  running: _running && !_composing,
+                  autofocus: _composing,
+                  placeholder: _composing ? '给主机发消息…' : '接着问…',
+                  onChanged: () => _queueCache(),
+                  onSend: () => unawaited(_send()),
+                  onStop: () => unawaited(_send(stop: true)),
                 ),
               ],
             ),
           ),
         ),
       ),
+    );
+  }
+
+  PreferredSizeWidget _bar(bool offline, bool hasRows) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final session = widget.session;
+    final subtitle = _composing
+        ? '还没有创建会话'
+        : [
+            if (session?.cwd case final cwd? when cwd.isNotEmpty) cwd,
+            widget.connection.transport,
+          ].join(' · ');
+    return AppBar(
+      automaticallyImplyLeading: !widget.embedded,
+      leading: widget.onSessions == null
+          ? null
+          : SizedBox(
+              width: 44,
+              child: IconButton(
+                tooltip: '返回会话列表',
+                onPressed: widget.onSessions,
+                icon: const Icon(Icons.arrow_back, size: 21),
+              ),
+            ),
+      titleSpacing: widget.onSessions == null ? 16 : 4,
+      title: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            session?.title ?? '新对话',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.titleSmall?.copyWith(
+              fontSize: 15,
+              height: 1.3,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 1),
+          Row(
+            children: [
+              if (_running && !_composing) ...[
+                const DlStatusDot(size: 5),
+                const SizedBox(width: 4),
+              ],
+              Flexible(
+                child: Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    fontSize: 11,
+                    height: 1.25,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+      actions: [
+        _AppBarKey(
+          tooltip: '后台任务',
+          icon: Icons.receipt_long_outlined,
+          onPressed: offline || _composing || session == null
+              ? null
+              : () => Navigator.of(context).push<void>(
+                  MaterialPageRoute(
+                    builder: (_) => HostJobsPage(
+                      connection: widget.connection,
+                      session: session,
+                    ),
+                  ),
+                ),
+        ),
+        _AppBarKey(
+          tooltip: '工作区文件',
+          icon: Icons.folder_outlined,
+          onPressed: offline || session == null
+              ? null
+              : () => Navigator.of(context).push<void>(
+                  MaterialPageRoute(
+                    builder: (_) => DshFilesPage(
+                      connection: widget.connection,
+                      session: session,
+                    ),
+                  ),
+                ),
+        ),
+        const SizedBox(width: 4),
+      ],
+    );
+  }
+}
+
+class _AppBarKey extends StatelessWidget {
+  const _AppBarKey({
+    required this.icon,
+    required this.onPressed,
+    required this.tooltip,
+  });
+
+  final IconData icon;
+  final VoidCallback? onPressed;
+  final String tooltip;
+
+  @override
+  Widget build(BuildContext context) => SizedBox.square(
+    dimension: 44,
+    child: IconButton(
+      tooltip: tooltip,
+      onPressed: onPressed,
+      iconSize: 21,
+      padding: EdgeInsets.zero,
+      icon: Icon(icon),
+    ),
+  );
+}
+
+class _Banner extends StatelessWidget {
+  const _Banner({required this.text, this.trailing, this.error = false});
+
+  final String text;
+  final Widget? trailing;
+  final bool error;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(DlSpace.gutter, 0, 8, 4),
+      child: Row(
+        children: [
+          Icon(
+            error ? Icons.error_outline : Icons.history,
+            size: 14,
+            color: error ? scheme.error : scheme.onSurfaceVariant,
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              text,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: error ? scheme.error : scheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          if (trailing != null) ?trailing,
+        ],
+      ),
+    );
+  }
+}
+
+/// 新会话空态：一句欢迎语 + 怎么用的提示。
+class _NewConversationHint extends StatelessWidget {
+  const _NewConversationHint({required this.running});
+
+  final bool running;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Align(
+      alignment: const Alignment(0, -0.15),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 52,
+              height: 52,
+              decoration: BoxDecoration(
+                color: scheme.primary.withValues(alpha: 0.1),
+                shape: BoxShape.circle,
+              ),
+              child: Icon(Icons.link_rounded, size: 24, color: scheme.primary),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              '想做点什么？',
+              style: DlType.textTheme.displaySmall?.copyWith(
+                fontSize: 22,
+                fontWeight: FontWeight.w300,
+                color: scheme.onSurface,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '在下面写第一句话，发出后才会创建会话。',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _Messages extends StatelessWidget {
+  const _Messages({
+    required this.rows,
+    required this.more,
+    required this.paging,
+    required this.offline,
+    required this.controller,
+    required this.connection,
+    required this.session,
+    required this.onOlder,
+  });
+
+  final List<DshTimelineRow> rows;
+  final bool more;
+  final bool paging;
+  final bool offline;
+  final ScrollController controller;
+  final DshHostConnection connection;
+  final DshSession? session;
+  final Future<void> Function() onOlder;
+
+  /// 换轮 22 / 同轮 8 / 过程行 0 / 卡片 12。
+  static double _gap(DshRowKind? above, DshRowKind kind) => switch (kind) {
+    DshRowKind.user => above == null ? 4 : DlSpace.betweenTurns,
+    DshRowKind.tool => 0,
+    DshRowKind.context => 6,
+    DshRowKind.notice => 10,
+    DshRowKind.delivery => 12,
+    DshRowKind.assistant => above == DshRowKind.assistant ? 6 : DlSpace.inTurn,
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final shown = rows.reversed.toList(growable: false);
+    return ListView.builder(
+      controller: controller,
+      reverse: true,
+      padding: const EdgeInsets.only(top: 10, bottom: 6),
+      itemCount: shown.length + (more ? 1 : 0),
+      itemBuilder: (context, index) {
+        if (index == shown.length) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Center(
+              child: TextButton(
+                onPressed: paging || offline ? null : onOlder,
+                child: const Text('加载更早消息'),
+              ),
+            ),
+          );
+        }
+        final row = shown[index];
+        // reverse 视图里「上面」是索引更大的那一项。
+        final aboveKind = index + 1 < shown.length
+            ? shown[index + 1].kind
+            : null;
+        return Padding(
+          key: ValueKey(row.id),
+          padding: EdgeInsets.only(top: _gap(aboveKind, row.kind), bottom: 0),
+          child: _TimelineItem(
+            line: row,
+            connection: connection,
+            session: session,
+            offline: offline || session == null,
+          ),
+        );
+      },
     );
   }
 }
@@ -396,9 +669,10 @@ class _TimelineItem extends StatelessWidget {
     required this.session,
     required this.offline,
   });
+
   final DshTimelineRow line;
   final DshHostConnection connection;
-  final DshSession session;
+  final DshSession? session;
   final bool offline;
 
   @override
@@ -410,11 +684,12 @@ class _TimelineItem extends StatelessWidget {
         return Align(
           alignment: Alignment.centerRight,
           child: Container(
-            margin: const EdgeInsets.only(left: 24),
-            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 14),
+            constraints: const BoxConstraints(maxWidth: 520),
+            margin: const EdgeInsets.only(left: 48),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
             decoration: BoxDecoration(
               color: scheme.secondaryContainer,
-              borderRadius: BorderRadius.circular(18),
+              borderRadius: DlShape.radiusLg,
             ),
             child: MessageContent(
               line.text,
@@ -436,50 +711,14 @@ class _TimelineItem extends StatelessWidget {
           ],
         );
       case DshRowKind.delivery:
-        return MessageActivity(
-          icon: Icons.inventory_2_outlined,
-          title: '交付文件',
-          initiallyExpanded: true,
-          status: '${line.files.length} 项',
-          children: [
-            for (final file in line.files)
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.insert_drive_file_outlined, size: 20),
-                title: Text(file.path.split(RegExp(r'[/\\]')).last),
-                subtitle: file.description.isEmpty
-                    ? null
-                    : Text(file.description),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: offline
-                    ? null
-                    : () => openWorkspaceFile(
-                        context,
-                        connection,
-                        session,
-                        file.path,
-                      ),
-              ),
-          ],
+        return _DeliveryCard(
+          files: line.files,
+          offline: offline,
+          onOpen: (file) =>
+              openWorkspaceFile(context, connection, session!, file.path),
         );
       case DshRowKind.tool:
-        final (icon, label) = _toolLabel(line.title);
-        return MessageActivity(
-          icon: icon,
-          title: line.title,
-          detail: line.detail.isEmpty ? label : line.detail,
-          status: switch (line.state) {
-            'complete' => '完成',
-            'failed' => '失败',
-            'interrupted' => '未返回结果',
-            _ => '运行中',
-          },
-          failed: line.state == 'failed',
-          children: [
-            if (line.input.isNotEmpty) _ToolDetail('参数', line.input),
-            if (line.text.isNotEmpty) _ToolDetail('结果', line.text),
-          ],
-        );
+        return _ToolView(line: line);
       case DshRowKind.context:
       case DshRowKind.notice:
         return MessageActivity(
@@ -488,6 +727,7 @@ class _TimelineItem extends StatelessWidget {
               : Icons.info_outline,
           title: line.title,
           detail: line.detail.isEmpty ? null : line.detail,
+          failed: line.kind == DshRowKind.notice,
           children: [
             if (line.text.isNotEmpty)
               MessageContent(line.text, secondary: true),
@@ -497,10 +737,595 @@ class _TimelineItem extends StatelessWidget {
   }
 }
 
-(IconData, String) _toolLabel(String name) {
+/// 工具行：32 高一行，展开是等宽代码井。
+class _ToolView extends StatefulWidget {
+  const _ToolView({required this.line});
+
+  final DshTimelineRow line;
+
+  @override
+  State<_ToolView> createState() => _ToolViewState();
+}
+
+class _ToolViewState extends State<_ToolView> {
+  bool _expanded = false;
+
+  /// 参数是缩进过的 JSON，这里再解析回来算一行摘要。
+  Map<String, Object?>? get _arguments {
+    final text = widget.line.input.trim();
+    if (!text.startsWith('{')) return null;
+    try {
+      final decoded = jsonDecode(text);
+      return decoded is Map<String, Object?> ? decoded : null;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  String _summary(String? name, Map<String, Object?>? args) {
+    final detail = widget.line.detail.trim();
+    if (args == null) {
+      return detail.isNotEmpty
+          ? detail
+          : widget.line.input.replaceAll(RegExp(r'\s+'), ' ').trim();
+    }
+    String? text(Object? value) =>
+        value is String && value.trim().isNotEmpty ? value.trim() : null;
+    final lower = (name ?? '').toLowerCase();
+    if (lower == 'bash' || lower == 'pwsh') {
+      return text(args['command']) ?? text(args['description']) ?? detail;
+    }
+    if (lower == 'present') {
+      final files = args['files'];
+      if (files is List) {
+        final names = [
+          for (final file in files)
+            if (file is Map && file['path'] is String)
+              (file['path'] as String).split(RegExp(r'[/\\]')).last,
+        ];
+        if (names.isNotEmpty) return names.join('、');
+      }
+    }
+    if (const {
+      'read',
+      'write',
+      'edit',
+      'read_image',
+      'str_replace_editor',
+    }.contains(lower)) {
+      final path = text(args['file_path']) ?? text(args['path']);
+      if (path != null) return path.split(RegExp(r'[/\\]')).last;
+    }
+    if (lower == 'grep') {
+      final pattern = text(args['pattern']);
+      final path = text(args['path']);
+      if (pattern != null) return path == null ? pattern : '$pattern · $path';
+    }
+    if (lower == 'glob') return text(args['pattern']) ?? '';
+    if (lower == 'web_fetch') {
+      return (text(args['url']) ?? '').replaceFirst(RegExp(r'^https?://'), '');
+    }
+    if (lower == 'web_search') return text(args['query']) ?? '';
+    if (lower == 'todo_write') {
+      final todos = args['todos'];
+      return todos is List ? '${todos.length} 项' : '';
+    }
+    for (final key in const [
+      'command',
+      'file_path',
+      'path',
+      'pattern',
+      'query',
+      'url',
+      'description',
+      'prompt',
+      'name',
+    ]) {
+      if (text(args[key]) case final value?) return value;
+    }
+    for (final value in args.values) {
+      if (text(value) case final value?) return value;
+    }
+    return detail;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final line = widget.line;
+    final (icon, verb) = _toolVerb(line.title);
+    final args = _arguments;
+    final failed = line.state == 'failed';
+    final running = line.state == 'running' || line.state == 'streaming';
+    final status = switch (line.state) {
+      'complete' => '',
+      'failed' => '失败',
+      'interrupted' => '已取消',
+      _ => '运行中',
+    };
+    final summary = _summary(line.title, args);
+    final hasDetails = line.input.isNotEmpty || line.text.isNotEmpty;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Semantics(
+          button: hasDetails,
+          expanded: hasDetails ? _expanded : null,
+          child: Material(
+            type: MaterialType.transparency,
+            child: InkWell(
+              onTap: hasDetails
+                  ? () => setState(() => _expanded = !_expanded)
+                  : null,
+              borderRadius: DlShape.radiusSm,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 32),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 24,
+                      child: Center(
+                        child: Icon(
+                          icon,
+                          size: 15,
+                          color: failed
+                              ? scheme.error
+                              : scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      line.title.isEmpty ? verb : _toolName(line.title),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        height: 1.3,
+                        color: failed ? scheme.error : scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    if (summary.isNotEmpty) ...[
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: Container(
+                          width: 3,
+                          height: 3,
+                          decoration: BoxDecoration(
+                            color: scheme.onSurfaceVariant.withValues(
+                              alpha: 0.5,
+                            ),
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                      ),
+                      Flexible(
+                        child: Text(
+                          summary,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontSize: 13,
+                            height: 1.3,
+                            color: scheme.onSurfaceVariant.withValues(
+                              alpha: 0.8,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (status.isNotEmpty) ...[
+                      const SizedBox(width: 6),
+                      Text(
+                        status,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontSize: 11,
+                          color: failed
+                              ? scheme.error
+                              : scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                    if (running)
+                      const Padding(
+                        padding: EdgeInsets.only(left: 6),
+                        child: DlStatusDot(size: 6),
+                      ),
+                    const Spacer(),
+                    if (hasDetails)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 4),
+                        child: AnimatedRotation(
+                          turns: _expanded ? 0.5 : 0,
+                          duration: DlMotion.of(context, DlMotion.collapse),
+                          curve: Curves.easeInOutCubic,
+                          child: Icon(
+                            Icons.expand_more,
+                            size: 16,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+        if (hasDetails)
+          DlReveal(
+            expanded: _expanded,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(32, 4, 0, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (line.input.isNotEmpty)
+                    _CodeWell(label: '参数', text: line.input),
+                  if (line.text.isNotEmpty) ...[
+                    if (line.input.isNotEmpty) const SizedBox(height: 6),
+                    _CodeWell(label: '结果', text: line.text),
+                  ],
+                ],
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _CodeWell extends StatefulWidget {
+  const _CodeWell({required this.label, required this.text});
+
+  final String label;
+  final String text;
+
+  @override
+  State<_CodeWell> createState() => _CodeWellState();
+}
+
+class _CodeWellState extends State<_CodeWell> {
+  bool _full = false;
+
+  static const _limit = 280.0;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final long = widget.text.length > 900;
+    return Container(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHigh,
+        borderRadius: DlShape.radiusMd,
+      ),
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text(
+              widget.label,
+              style: DlType.eyebrow(scheme.onSurfaceVariant),
+            ),
+          ),
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: _full ? 1200 : _limit),
+            child: SingleChildScrollView(
+              child: SelectableText(
+                widget.text,
+                style: DlType.mono(color: scheme.onSurface),
+              ),
+            ),
+          ),
+          if (long)
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: () => setState(() => _full = !_full),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  minimumSize: const Size(0, 30),
+                ),
+                child: Text(_full ? '收起' : '查看全部'),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 交付文件卡片。
+class _DeliveryCard extends StatelessWidget {
+  const _DeliveryCard({
+    required this.files,
+    required this.offline,
+    required this.onOpen,
+  });
+
+  final List<DshDeliveredFile> files;
+  final bool offline;
+  final ValueChanged<DshDeliveredFile> onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Container(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow,
+        borderRadius: DlShape.radiusMd,
+      ),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.inventory_2_outlined,
+                size: 15,
+                color: scheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: 7),
+              Text(
+                '交付文件',
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                '${files.length} 项',
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          for (final file in files)
+            InkWell(
+              onTap: offline ? null : () => onOpen(file),
+              borderRadius: DlShape.radiusSm,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.insert_drive_file_outlined,
+                      size: 17,
+                      color: scheme.primary,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            file.path.split(RegExp(r'[/\\]')).last,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: scheme.onSurface,
+                            ),
+                          ),
+                          if (file.description.isNotEmpty)
+                            Text(
+                              file.description,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    Icon(
+                      Icons.chevron_right,
+                      size: 18,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 输入条：单行 48，胶囊 r28，发送键 36。
+class _Composer extends StatefulWidget {
+  const _Composer({
+    required this.controller,
+    required this.enabled,
+    required this.sending,
+    required this.running,
+    this.autofocus = false,
+    required this.placeholder,
+    required this.onChanged,
+    required this.onSend,
+    required this.onStop,
+  });
+
+  final TextEditingController controller;
+  final bool enabled;
+  final bool sending;
+  final bool running;
+  final bool autofocus;
+  final String placeholder;
+  final VoidCallback onChanged;
+  final VoidCallback onSend;
+  final VoidCallback onStop;
+
+  @override
+  State<_Composer> createState() => _ComposerState();
+}
+
+class _ComposerState extends State<_Composer> {
+  final _focus = FocusNode();
+  bool _focused = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _focus.addListener(_onFocus);
+  }
+
+  void _onFocus() {
+    if (_focused != _focus.hasFocus) setState(() => _focused = _focus.hasFocus);
+  }
+
+  @override
+  void dispose() {
+    _focus.removeListener(_onFocus);
+    _focus.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final empty = widget.controller.text.trim().isEmpty;
+    final busy = widget.sending;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+      child: AnimatedContainer(
+        duration: DlMotion.of(context, DlMotion.collapse),
+        curve: Curves.easeInOutCubic,
+        padding: const EdgeInsets.fromLTRB(18, 6, 6, 6),
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(_focused ? 20 : 28),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 7),
+                child: TextField(
+                  controller: widget.controller,
+                  focusNode: _focus,
+                  autofocus: widget.autofocus,
+                  enabled: widget.enabled,
+                  minLines: 1,
+                  maxLines: 6,
+                  onChanged: (_) => setState(widget.onChanged),
+                  style: theme.textTheme.bodyLarge?.copyWith(
+                    fontSize: 15,
+                    height: 1.45,
+                  ),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    border: InputBorder.none,
+                    contentPadding: EdgeInsets.zero,
+                    hintText: widget.placeholder,
+                    hintStyle: theme.textTheme.bodyLarge?.copyWith(
+                      fontSize: 15,
+                      height: 1.45,
+                      color: scheme.onSurfaceVariant.withValues(alpha: 0.7),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            SizedBox.square(
+              dimension: 36,
+              child: widget.running
+                  ? _RoundSend(
+                      icon: Icons.stop_rounded,
+                      tone: _SendTone.tonal,
+                      onTap: busy ? null : widget.onStop,
+                    )
+                  : _RoundSend(
+                      icon: Icons.arrow_upward_rounded,
+                      onTap: busy || !widget.enabled || empty
+                          ? null
+                          : widget.onSend,
+                      busy: busy,
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+enum _SendTone { filled, tonal }
+
+class _RoundSend extends StatelessWidget {
+  const _RoundSend({
+    required this.icon,
+    required this.onTap,
+    this.busy = false,
+    this.tone = _SendTone.filled,
+  });
+
+  final IconData icon;
+  final VoidCallback? onTap;
+  final bool busy;
+  final _SendTone tone;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final background = tone == _SendTone.filled
+        ? (onTap == null
+              ? scheme.onSurface.withValues(alpha: 0.12)
+              : scheme.primary)
+        : scheme.secondaryContainer;
+    final foreground = tone == _SendTone.filled
+        ? (onTap == null
+              ? scheme.onSurface.withValues(alpha: 0.38)
+              : scheme.onPrimary)
+        : scheme.onSecondaryContainer;
+    return Semantics(
+      button: true,
+      child: Material(
+        color: background,
+        shape: const CircleBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Center(
+            child: busy
+                ? SizedBox.square(
+                    dimension: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: foreground,
+                    ),
+                  )
+                : AnimatedSwitcher(
+                    duration: DlMotion.of(context, DlMotion.quick),
+                    child: Icon(
+                      icon,
+                      key: ValueKey(icon),
+                      size: 20,
+                      color: foreground,
+                    ),
+                  ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+(IconData, String) _toolVerb(String name) {
   final value = name.toLowerCase();
   if (RegExp(r'bash|shell|command|terminal|exec').hasMatch(value)) {
-    return (Icons.terminal, '命令');
+    return (Icons.terminal, '运行');
   }
   if (RegExp(r'search|browse|web|fetch').hasMatch(value)) {
     return (Icons.travel_explore, '检索');
@@ -515,43 +1340,14 @@ class _TimelineItem extends StatelessWidget {
     return (Icons.account_tree_outlined, '任务');
   }
   if (RegExp(r'plan|todo').hasMatch(value)) return (Icons.checklist, '计划');
-  return (Icons.extension_outlined, '工具调用');
+  return (Icons.extension_outlined, '工具');
 }
 
-class _ToolDetail extends StatelessWidget {
-  const _ToolDetail(this.label, this.payload);
-  final String label;
-  final String payload;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Padding(
-      padding: const EdgeInsets.only(top: 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(label, style: theme.textTheme.labelMedium),
-          const SizedBox(height: 6),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(9),
-            decoration: BoxDecoration(
-              color: theme.colorScheme.surfaceContainer,
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: SelectableText(
-              payload,
-              style: theme.textTheme.bodySmall?.copyWith(
-                fontFamily: 'monospace',
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+/// 展示用的工具名：`mcp__server__tool` 只留最后一段。
+String _toolName(String name) {
+  if (!name.startsWith('mcp__')) return name;
+  final last = name.split('__').last;
+  return last.isEmpty ? name : last;
 }
 
 class DshFilesPage extends StatefulWidget {
@@ -602,28 +1398,48 @@ class _DshFilesPageState extends State<DshFilesPage> {
     appBar: AppBar(
       title: const Text('工作区文件'),
       actions: [
-        IconButton(
+        _AppBarKey(
           tooltip: '刷新目录',
-          icon: const Icon(Icons.refresh),
+          icon: Icons.refresh,
           onPressed: () => setState(() => _loading = _list()),
         ),
+        const SizedBox(width: 4),
       ],
     ),
     body: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        ListTile(
-          leading: _folders.isEmpty
-              ? const Icon(Icons.folder_outlined)
-              : IconButton(
-                  tooltip: '上一级',
-                  icon: const Icon(Icons.arrow_upward),
-                  onPressed: () => setState(() {
-                    _folders.removeLast();
-                    _loading = _list();
-                  }),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 4, 10, 4),
+          child: Row(
+            children: [
+              if (_folders.isEmpty)
+                const SizedBox(width: 44)
+              else
+                SizedBox.square(
+                  dimension: 44,
+                  child: IconButton(
+                    tooltip: '上一级',
+                    iconSize: 20,
+                    onPressed: () => setState(() {
+                      _folders.removeLast();
+                      _loading = _list();
+                    }),
+                    icon: const Icon(Icons.arrow_upward),
+                  ),
                 ),
-          title: Text(_path),
+              Expanded(
+                child: Text(
+                  _path,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: DlType.mono(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
         Expanded(
           child: FutureBuilder<Object?>(
@@ -633,24 +1449,56 @@ class _DshFilesPageState extends State<DshFilesPage> {
                 return Center(child: Text(hostError(snapshot.error!)));
               }
               if (snapshot.data case {'entries': final List entries}) {
-                if (entries.isEmpty) return const Center(child: Text('此目录为空'));
-                return ListView(
-                  children: [
-                    for (final entry in entries)
-                      if (entry case {
-                        'name': final String name,
-                        'type': final String type,
-                      })
-                        ListTile(
-                          leading: Icon(
-                            type == 'directory'
-                                ? Icons.folder_outlined
-                                : Icons.description_outlined,
-                          ),
-                          title: Text(name),
-                          onTap: () => _open(name, type == 'directory'),
+                if (entries.isEmpty) {
+                  return const Center(child: Text('此目录为空'));
+                }
+                return ListView.builder(
+                  padding: const EdgeInsets.fromLTRB(10, 0, 10, 16),
+                  itemCount: entries.length,
+                  itemBuilder: (context, index) {
+                    final entry = entries[index];
+                    if (entry case {
+                      'name': final String name,
+                      'type': final String type,
+                    }) {
+                      final directory = type == 'directory';
+                      return DlRow(
+                        height: 42,
+                        onTap: () => _open(name, directory),
+                        child: Row(
+                          children: [
+                            Icon(
+                              directory
+                                  ? Icons.folder_outlined
+                                  : Icons.description_outlined,
+                              size: 18,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.bodyMedium,
+                              ),
+                            ),
+                            if (directory)
+                              Icon(
+                                Icons.chevron_right,
+                                size: 18,
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onSurfaceVariant,
+                              ),
+                          ],
                         ),
-                  ],
+                      );
+                    }
+                    return const SizedBox.shrink();
+                  },
                 );
               }
               return snapshot.connectionState == ConnectionState.done

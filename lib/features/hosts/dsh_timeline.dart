@@ -62,9 +62,7 @@ class DshTimeline {
   String? _attempt;
   String _turn = '';
 
-  Iterable<DshTimelineRow> get rows => _rows.values.where(
-    (row) => row.kind != DshRowKind.delivery || !running || row.turn != _turn,
-  );
+  Iterable<DshTimelineRow> get rows => _rows.values;
   int? get firstSequence => _journal.isEmpty ? null : _journal.firstKey();
   int get latestSequence => _journal.isEmpty ? 0 : _journal.lastKey()!;
 
@@ -213,19 +211,53 @@ class DshTimeline {
         final raw = message['content'];
         final text = _content(raw);
         final reasoning = _content(raw, reasoning: true);
-        if (text.isEmpty && reasoning.isEmpty && previous == null) return;
-        _rows[id] = DshTimelineRow(
-          id: id,
-          kind: kind,
-          turn: turn,
-          title: kind == DshRowKind.context
-              ? (event['type'] == 'system/message' ? '系统上下文' : '上下文注入')
-              : '',
-          detail:
-              _text(source?['pluginId'] ?? source?['name'] ?? sourceKind) ?? '',
-          text: text.isEmpty ? previous?.text ?? '' : text,
-          reasoning: reasoning.isEmpty ? previous?.reasoning ?? '' : reasoning,
-        );
+        if (text.isEmpty && reasoning.isEmpty && previous == null) {
+          // 只有工具调用的助手消息也要把工具行建出来，下面统一处理。
+        } else {
+          _rows[id] = DshTimelineRow(
+            id: id,
+            kind: kind,
+            turn: turn,
+            title: kind == DshRowKind.context
+                ? (event['type'] == 'system/message' ? '系统上下文' : '上下文注入')
+                : '',
+            detail:
+                _text(source?['pluginId'] ?? source?['name'] ?? sourceKind) ??
+                '',
+            text: text.isEmpty ? previous?.text ?? '' : text,
+            reasoning: reasoning.isEmpty
+                ? previous?.reasoning ?? ''
+                : reasoning,
+          );
+        }
+        // assistant/message 里的 tool-call part 是工具行的第三个入口：
+        // 有些主机的工具调用只出现在这条消息里，不发 tool/call。
+        if (event['type'] == 'assistant/message' && raw is List) {
+          for (final part in raw.whereType<Map>()) {
+            if (!const {
+              'tool-call',
+              'tool_use',
+              'tool_call',
+              'toolCall',
+            }.contains(part['type'])) {
+              continue;
+            }
+            _tool(
+              {
+                'callId': part['id'] ?? part['toolCallId'],
+                'name': part['name'],
+                'arguments': part['input'] ?? part['arguments'],
+                'turn': turn,
+                'step': step,
+              },
+              null,
+              finished: false,
+              turn: turn,
+              step: step,
+              fallback: '$seq',
+            );
+          }
+        }
       case 'tool/call' || 'tool/result':
         _tool(
           data,
@@ -265,19 +297,55 @@ class DshTimeline {
   void _chunk(String step, Object? input) {
     if (input is! Map) return;
     final type = input['type'];
-    if (type == 'tool-call-delta') {
-      final id = _text(input['callId'] ?? input['id']);
+    if (type == 'block-end') {
+      final block = _map(input['block']);
+      if (block == null) return;
+      if (const {
+        'tool-call',
+        'tool_use',
+        'tool_call',
+      }.contains(block['type'])) {
+        final id = _text(block['id'] ?? block['toolCallId']);
+        final pending = 'pending:$step:${input['index'] ?? 0}';
+        final key = id == null ? pending : 'tool:$id';
+        final row = _rows[key] ?? _rows.remove(pending);
+        final arguments = block['input'] ?? block['arguments'];
+        _rows[key] = DshTimelineRow(
+          id: key,
+          kind: DshRowKind.tool,
+          turn: _turn,
+          title: _text(block['name']) ?? row?.title ?? '工具',
+          input: arguments == null
+              ? row?.input ?? ''
+              : _detail(_map(arguments) ?? _parseMap(arguments) ?? arguments),
+          state: 'running',
+        );
+      }
+      return;
+    }
+    if (const {
+      'tool-call-delta',
+      'tool_call_delta',
+      'tool-input-delta',
+    }.contains(type)) {
+      final id = _text(input['callId'] ?? input['id'] ?? input['toolCallId']);
       final pending = 'pending:$step:${input['index'] ?? 0}';
       final key = id == null ? pending : 'tool:$id';
       final row = _rows[key] ?? (key == pending ? null : _rows.remove(pending));
       if (row != null && row.state != 'streaming') return;
+      final fragment =
+          input['argumentsDelta'] ??
+          input['delta'] ??
+          input['text'] ??
+          input['arguments'] ??
+          input['partialJson'] ??
+          '';
       _rows[key] = DshTimelineRow(
         id: key,
         kind: DshRowKind.tool,
         turn: _turn,
         title: _text(input['name'] ?? input['toolName']) ?? row?.title ?? '工具',
-        input:
-            '${row?.input ?? ''}${input['argumentsDelta'] ?? input['delta'] ?? input['text'] ?? ''}',
+        input: '${row?.input ?? ''}$fragment',
         state: 'streaming',
       );
       return;
@@ -310,9 +378,45 @@ class DshTimeline {
   }) {
     final message = _map(data['message']);
     final source = _map(message?['source']);
-    final id = _text(source?['callId']) ?? _text(data['callId'] ?? data['id']);
+    final content = message?['content'];
+    final blocks = content is List
+        ? content.whereType<Map>().toList(growable: false)
+        : const <Map>[];
+    // 主机可能把工具调用包在 message.content 里（tool-call / tool_use 块），
+    // 也可能直接摊在 data 上。两种都要认，认不出来也不能丢行。
+    final call = blocks
+        .where(
+          (block) => const {
+            'tool-call',
+            'tool_use',
+            'tool_call',
+            'toolCall',
+          }.contains(block['type']),
+        )
+        .firstOrNull;
+    final result = blocks
+        .where(
+          (block) => const {
+            'tool-result',
+            'tool_result',
+            'toolResult',
+          }.contains(block['type']),
+        )
+        .firstOrNull;
+    final id =
+        _text(message?['toolCallId']) ??
+        _text(source?['callId']) ??
+        _text(call?['id']) ??
+        _text(result?['toolCallId']) ??
+        _text(result?['tool_use_id']) ??
+        _text(data['callId'] ?? data['toolCallId'] ?? data['id']);
     final key = 'tool:${id ?? fallback}';
-    final title = _text(view?['title'] ?? data['name'] ?? data['toolName']);
+    final name =
+        _text(data['name']) ??
+        _text(data['toolName']) ??
+        _text(call?['name']) ??
+        _text(source?['name']);
+    final title = name ?? _text(view?['title']) ?? _text(source?['pluginId']);
     final pending = _rows.entries
         .where(
           (entry) =>
@@ -322,21 +426,33 @@ class DshTimeline {
         .firstOrNull;
     final previous =
         _rows[key] ?? (pending == null ? null : _rows.remove(pending.key));
-    final arguments = data['arguments'] ?? data['input'];
-    final content = message?['content'];
+    final arguments =
+        data['arguments'] ??
+        data['input'] ??
+        call?['input'] ??
+        call?['arguments'] ??
+        result?['input'];
     final failure =
         data['isError'] == true ||
         data['error'] != null ||
         message?['isError'] == true ||
-        content is List &&
-            content.whereType<Map>().any((item) => item['isError'] == true);
+        result?['isError'] == true ||
+        result?['is_error'] == true ||
+        blocks.any((item) => item['isError'] == true);
     final output = finished ? _toolOutput(view, content, data) : '';
+    // 参数在线上是 JSON 字符串（tool/call 和 assistant/message 的 tool-call part
+    // 都是），能解析就按对象缩进显示。
+    final shownArguments = arguments is String
+        ? (_parseMap(arguments) ?? arguments)
+        : arguments;
     _rows[key] = DshTimelineRow(
       id: key,
       kind: DshRowKind.tool,
       turn: turn,
       title: title ?? previous?.title ?? '工具',
-      input: arguments == null ? previous?.input ?? '' : _detail(arguments),
+      input: shownArguments == null
+          ? previous?.input ?? ''
+          : _detail(shownArguments),
       text: finished ? output : previous?.text ?? '',
       detail:
           _text(view?['description'] ?? view?['cwd'] ?? data['summary']) ??
@@ -348,28 +464,88 @@ class DshTimeline {
                 ? previous!.state
                 : 'running'),
     );
-    final name = _text(data['name'] ?? data['toolName']) ?? '';
-    if (!finished && name.split(RegExp(r'[:/._-]+')).last == 'present') {
-      final decoded = _map(arguments) ?? _parseMap(arguments);
+    // tool/result 不带工具名，得沿用 tool/call 那一行记下的标题。
+    final resolvedName = name ?? previous?.title;
+    final toolName = (resolvedName ?? '').toLowerCase();
+    if (_looksLikeDelivery(toolName)) {
+      final decoded =
+          _map(arguments) ??
+          _parseMap(arguments) ??
+          _map(view?['content']) ??
+          _map(result?['output']);
       if (decoded != null) {
-        _deliveries({'callId': id, 'files': decoded['files']}, turn, fallback);
+        _deliveries({'callId': id, ...decoded}, turn, fallback);
+      }
+    }
+    if (finished && _looksLikeDelivery(toolName)) {
+      final fromResult =
+          _map(data['result']) ??
+          _map(data['output']) ??
+          _map(result?['output']);
+      if (fromResult != null) {
+        _deliveries({'callId': id, ...fromResult}, turn, fallback);
+      }
+    }
+    // write / str_replace_editor create 成功出来的文件也算交付（模型不一定调 present）。
+    if (finished && !failure) {
+      final created = _createdPath(resolvedName, data, arguments);
+      if (created != null) {
+        _deliveries(
+          {
+            'callId': id,
+            'files': [
+              {'path': created},
+            ],
+          },
+          turn,
+          fallback,
+        );
       }
     }
     if (finished && failure && id != null) _rows.remove('delivery:$id');
   }
 
+  /// `write`（新建）与 `str_replace_editor create` 成功时新建的文件。
+  String? _createdPath(String? name, Map data, Object? arguments) {
+    if (name == null) return null;
+    final meta = _map(data['meta']);
+    final args = _map(arguments) ?? _parseMap(arguments);
+    if (name == 'write') {
+      if (meta?['operation'] != 'create') return null;
+    } else if (name == 'str_replace_editor') {
+      if (args?['command'] != 'create') return null;
+    } else {
+      return null;
+    }
+    final recorded = meta?['path'];
+    final path = recorded is String && recorded.trim().isNotEmpty
+        ? recorded
+        : args?['file_path'] ?? args?['path'];
+    if (path is! String || path.trim().isEmpty) return null;
+    return _artifactPath(path) ? path : null;
+  }
+
+  /// 名字里带这几个词的工具，参数/结果里的 `files` 当成交付文件。
+  bool _looksLikeDelivery(String name) =>
+      RegExp(r'present|deliver|artifact|write_file|save_file').hasMatch(name);
+
   void _deliveries(Map data, String turn, String fallback) {
-    final raw = data['files'];
+    final raw =
+        data['files'] ?? data['items'] ?? data['paths'] ?? data['artifacts'];
     if (raw is! List) return;
     final files = <String, DshDeliveredFile>{};
     for (final value in raw) {
       final path = value is Map
-          ? _text(value['path'] ?? value['url'])
+          ? _text(
+              value['path'] ?? value['url'] ?? value['name'] ?? value['file'],
+            )
           : _text(value);
       if (path == null) continue;
       files[path] = DshDeliveredFile(
         path,
-        value is Map ? _text(value['description']) ?? '' : '',
+        value is Map
+            ? _text(value['description'] ?? value['summary']) ?? ''
+            : '',
       );
     }
     if (files.isEmpty) return;
@@ -415,7 +591,9 @@ String _content(Object? value, {bool reasoning = false}) {
       else if (!reasoning)
         switch (item['type']) {
           'text' => _text(item['text']) ?? '',
-          'tool-result' => _content(item['content']),
+          'tool-result' ||
+          'tool_result' => _content(item['content'] ?? item['text']),
+          'tool-call' || 'tool_use' || 'tool_call' => '',
           'file' => '[附件] ${item['name'] ?? item['path'] ?? ''}',
           'image' => '[图片]',
           'reasoning' => '',
@@ -443,4 +621,49 @@ String _detail(Object? value) {
     text = const JsonEncoder.withIndent('  ').convert(value);
   }
   return text.length > 24000 ? '${text.substring(0, 24000)}\n…余下内容已省略' : text;
+}
+
+/// 交付文件的扩展名（文档 / 表格 / 图片 / 压缩包 / 音视频 / 网页）。
+/// 代码、配置、Markdown、纯文本不算 —— 那些是过程，不是交付物。
+const _artifactExtensions = {
+  'pdf',
+  'doc',
+  'docx',
+  'xls',
+  'xlsx',
+  'csv',
+  'ppt',
+  'pptx',
+  'odt',
+  'ods',
+  'odp',
+  'png',
+  'jpg',
+  'jpeg',
+  'gif',
+  'webp',
+  'bmp',
+  'svg',
+  'heic',
+  'zip',
+  'tar',
+  'gz',
+  '7z',
+  'rar',
+  'mp3',
+  'wav',
+  'm4a',
+  'mp4',
+  'mov',
+  'webm',
+  'mkv',
+  'html',
+  'htm',
+};
+
+bool _artifactPath(String path) {
+  final name = path.split(RegExp(r'[/\\]')).last;
+  final dot = name.lastIndexOf('.');
+  if (dot <= 0 || dot == name.length - 1) return false;
+  return _artifactExtensions.contains(name.substring(dot + 1).toLowerCase());
 }

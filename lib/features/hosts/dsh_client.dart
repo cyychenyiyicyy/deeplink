@@ -6,9 +6,10 @@ import 'dart:math';
 import 'package:http/http.dart' as http;
 
 class DshException implements Exception {
-  const DshException(this.message, {this.retryable = true});
+  const DshException(this.message, {this.retryable = true, this.code});
   final String message;
   final bool retryable;
+  final String? code;
 }
 
 String dshRequestId({bool device = false}) {
@@ -36,6 +37,8 @@ class DshSession {
     this.parent,
     this.cwd,
     this.running = false,
+    this.updatedAt,
+    this.blank = false,
   });
 
   final String id;
@@ -45,12 +48,23 @@ class DshSession {
   final String? cwd;
   final bool running;
 
+  /// 主机 `session/list` 给出的最近活动时间；解析不出来时为 null（列表就不分时间段）。
+  final DateTime? updatedAt;
+
+  /// 主机还没给标题（`projections.blank`）。
+  final bool blank;
+
+  bool get isSubagent => parent != null;
+
   Map<String, Object?> toCache() => {
     'sessionId': id,
     'title': title,
     'workspaceId': workspace,
     'parentSessionId': parent,
     'cwd': cwd,
+    'running': running,
+    if (updatedAt != null) 'updatedAt': updatedAt!.toIso8601String(),
+    if (blank) 'blank': true,
   };
 
   Map<String, Object?> get address => parent == null
@@ -81,7 +95,24 @@ class DshSession {
       parent: _text(value['parentSessionId']),
       cwd: (values is Map ? _text(values['cwd']) : null) ?? _text(value['cwd']),
       running: value['running'] == true,
+      updatedAt: _time(
+        value['updatedAt'] ??
+            value['lastActivityAt'] ??
+            (values is Map ? values['updatedAt'] : null),
+      ),
+      blank: (values is Map ? values['blank'] : value['blank']) == true,
     );
+  }
+
+  /// 主机把时间写成 ISO 字符串或毫秒/秒时间戳都可能，解析不了就当没有。
+  static DateTime? _time(Object? value) {
+    if (value is int) {
+      return DateTime.fromMillisecondsSinceEpoch(
+        value < 100000000000 ? value * 1000 : value,
+      );
+    }
+    if (value is String) return DateTime.tryParse(value)?.toLocal();
+    return null;
   }
 
   static String? _text(Object? value) =>
@@ -153,10 +184,36 @@ class DshHostConnection {
     },
   });
 
-  Future<void> prompt(DshSession session, String text) async {
+  /// 建一个新会话。工作区优先，其次工作目录，都没有就用主机的默认目录。
+  Future<DshSession> createSession({String? cwd, String? workspaceId}) async {
+    final result = await call('session/create', {
+      'request': {
+        if (workspaceId != null && workspaceId.isNotEmpty)
+          'workspaceId': workspaceId,
+        if (cwd != null && cwd.isNotEmpty) 'cwd': cwd,
+      },
+    });
+    if (result case {'sessionId': final String id} when id.isNotEmpty) {
+      return DshSession(
+        id: id,
+        title: '新会话',
+        cwd: cwd,
+        workspace: workspaceId,
+        updatedAt: DateTime.now(),
+        blank: true,
+      );
+    }
+    throw const DshException('主机没有返回新会话 ID。');
+  }
+
+  Future<void> prompt(
+    DshSession session,
+    String text, {
+    String? requestId,
+  }) async {
     await call('session/prompt', {
       'request': {
-        'requestId': dshRequestId(),
+        'requestId': requestId ?? dshRequestId(),
         'sessionId': session.id,
         'mode': 'queue',
         'content': [
@@ -375,8 +432,13 @@ class DshClient {
 Object? unwrapDshResult(Object? result) {
   if (result case {'ok': true, 'value': final Object? value}) return value;
   if (result case {'ok': true}) return null;
-  if (result case {'ok': false, 'error': {'message': final String message}}) {
-    throw DshException(message);
+  if (result case {'ok': false, 'error': final Map error}) {
+    final message = error['message'];
+    final code = error['code'];
+    throw DshException(
+      message is String && message.isNotEmpty ? message : '主机拒绝了请求。',
+      code: code is String && code.isNotEmpty ? code : null,
+    );
   }
   throw const DshException('主机拒绝了请求或返回格式不受支持。');
 }

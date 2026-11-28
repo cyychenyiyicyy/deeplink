@@ -11,12 +11,13 @@ Deeplink 是面向 Android 手机和平板的 Flutter 客户端。它支持 Deep
 | 模型 API | DeepSeek、OpenAI Chat Completions、Anthropic Messages 和自定义兼容地址。可搜索在线供应商并用 API Key 连接，也可手填自定义模型 ID |
 | 模型与思考 | 在聊天输入栏点击模型，使用分档滑条调整支持的思考强度，再点模型名称切换供应商或模型 |
 | 消息渲染 | 本地与远程会话共用 Markdown、GFM 表格、代码块和 LaTeX，思考与工具详情可展开 |
-| 本地会话 | 会话历史、草稿和可选联网搜索。搜索支持 Exa、Tavily 与 DeepSeek，返回的来源可查看 |
+| 本地会话 | 会话历史、草稿和可选联网搜索。搜索是交给模型的 `web_search` 工具，模型按需调用，最多三轮；来源可查看 |
 | 远程连接 | DSH Remote 邮箱密码与服务器支持的第三方浏览器或扫码授权、SSH 密码或私钥、HTTPS 网关启动令牌 |
-| 远程会话 | 平板会话侧栏和手机列表详情视图，可新建、发送、停止、重命名、派生、置顶和归档。可缓存会话与草稿 |
+| 远程会话 | 列表按最近活动分组（今天/昨天/近 7 天/更早），可搜索与筛选；「新对话」先写再发，发出去才创建会话。可发送、停止、重命名、派生、置顶和归档，会话与草稿可缓存 |
+| 远程消息 | 工具调用按 callId 归并成一行（支持 `tool/call`、`tool/result`、助手消息里的工具块三种来源），展开是等宽代码井；交付文件按轮显示并可打开 |
 | 远程文件 | 浏览工作区，预览文本、Markdown、图片与 PDF；分块下载并使用 Android 文件选择器保存 |
 | 主机管理 | 查看主机工作区、定时任务和运行记录，立即运行已有定时任务，启停可管理的插件 |
-| Android 界面 | Material 3，跟随系统明暗外观。手机底部导航，平板侧栏导航和聊天历史并排显示 |
+| Android 界面 | Material 3，跟随系统明暗外观。手机底部导航，平板侧栏导航和聊天历史并排显示。token 集中在 `lib/ui/deeplink_ui.dart`，字号可在「设置 → 对话字号」调整 |
 
 ## 安装测试版
 
@@ -32,7 +33,11 @@ Deeplink 是面向 Android 手机和平板的 Flutter 客户端。它支持 Deep
 
 OpenCode Go 的聊天模型由其公开模型接口提供。Deeplink 会为同一对话重复使用 `x-opencode-session`。API Key 在首次推理时验证。 [OpenCode Go 文档](https://opencode.ai/docs/console/go/)
 
-在输入栏打开「联网」后，应用先搜索当前消息，再将结果传给模型。可在「设置 → 联网搜索」选择服务。Exa 无需 API Key，Tavily 使用单独配置的 Key，DeepSeek 使用已保存的官方 DeepSeek API Key。
+在输入栏打开「联网」后，模型会在需要时调用 `web_search`（最多三轮、每次搜索的来源可查），普通问答不会强制搜索。可在「设置 → 联网搜索」选择服务。Exa 无需 API Key，Tavily 使用单独配置的 Key，DeepSeek 使用已保存的官方 DeepSeek API Key。
+
+**界面与字号**
+
+字号、圆角、间距、动效时长都定义在 `lib/ui/deeplink_ui.dart`，页面里不再写字面量。正文基准 15，可在「设置 → 对话字号」按小/标准/大/特大调整。
 
 **连接 DSH 主机**
 
@@ -71,10 +76,11 @@ flutter build apk --debug
 | 路径 | 职责 |
 | --- | --- |
 | `lib/main.dart` | 应用主题、页面路由和自适应导航 |
+| `lib/ui/deeplink_ui.dart` | 字号、间距、圆角、动效 token 与共用小部件 |
 | `lib/features/chat/` | 模型 API、会话状态和聊天界面 |
 | `lib/features/models/` | 供应商目录、模型列表和思考强度设置 |
-| `lib/features/hosts/` | DSH Remote、SSH、HTTPS 网关和远程主机界面 |
-| `lib/features/settings/` | 模型连接测试及 API Key 设置 |
+| `lib/features/hosts/` | DSH Remote、SSH、HTTPS 网关、会话列表与远程会话界面 |
+| `lib/features/settings/` | 模型连接测试、API Key 与外观设置 |
 | `lib/data/` | 依赖注入、SQLite 会话存储与平台安全存储 |
 | `test/` | 协议、存储与布局测试 |
 

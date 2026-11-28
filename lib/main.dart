@@ -2,11 +2,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'data/ui_settings.dart';
 import 'features/chat/chat_page.dart';
 import 'features/hosts/host_page.dart';
 import 'features/hosts/host_controller.dart';
 import 'features/models/model_picker_page.dart';
 import 'features/settings/settings_page.dart';
+import 'ui/deeplink_ui.dart';
 
 void main() => runApp(const ProviderScope(child: DeeplinkApp()));
 
@@ -31,31 +33,68 @@ final _router = GoRouter(
   ],
 );
 
-class DeeplinkApp extends StatelessWidget {
+class DeeplinkApp extends ConsumerWidget {
   const DeeplinkApp({super.key});
 
-  @override
-  Widget build(BuildContext context) {
-    ThemeData theme(Brightness brightness) => ThemeData(
+  ThemeData _theme(Brightness brightness) {
+    final scheme = ColorScheme.fromSeed(
+      seedColor: const Color(0xFF5459A4),
+      brightness: brightness,
+    );
+    return ThemeData(
+      colorScheme: scheme,
+      textTheme: DlType.textTheme.apply(
+        bodyColor: scheme.onSurface,
+        displayColor: scheme.onSurface,
+      ),
       expansionTileTheme: const ExpansionTileThemeData(
         shape: Border(),
         collapsedShape: Border(),
       ),
       tabBarTheme: const TabBarThemeData(dividerColor: Colors.transparent),
-      colorScheme: ColorScheme.fromSeed(
-        seedColor: const Color(0xFF5459A4),
-        brightness: brightness,
+      appBarTheme: AppBarTheme(
+        backgroundColor: scheme.surface,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        toolbarHeight: 54,
+        centerTitle: false,
+        titleTextStyle: DlType.textTheme.titleMedium?.copyWith(
+          color: scheme.onSurface,
+        ),
+      ),
+      listTileTheme: const ListTileThemeData(
+        dense: true,
+        visualDensity: VisualDensity.compact,
+        minVerticalPadding: 6,
+      ),
+      snackBarTheme: const SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+      ),
+      pageTransitionsTheme: const PageTransitionsTheme(
+        builders: {
+          TargetPlatform.android: FadeForwardsPageTransitionsBuilder(),
+        },
       ),
     );
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final scale = ref.watch(chatTextScaleProvider).value ?? 1.0;
     return MaterialApp.router(
       title: 'Deeplink',
       debugShowCheckedModeBanner: false,
-      theme: theme(Brightness.light),
-      darkTheme: theme(Brightness.dark),
+      theme: _theme(Brightness.light),
+      darkTheme: _theme(Brightness.dark),
       locale: const Locale('zh'),
       supportedLocales: const [Locale('zh')],
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       routerConfig: _router,
+      builder: (context, child) => DlTypeScale(
+        chatScale: scale,
+        child: child ?? const SizedBox.shrink(),
+      ),
     );
   }
 }

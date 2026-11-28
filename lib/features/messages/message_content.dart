@@ -11,6 +11,8 @@ import 'package:markdown/markdown.dart' as md;
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../ui/deeplink_ui.dart';
+
 Uri? messageWebLink(String? value) {
   final uri = value == null ? null : Uri.tryParse(value);
   if (uri == null ||
@@ -82,30 +84,33 @@ class _MessageContentState extends State<MessageContent> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final text =
-        (widget.secondary
-                ? theme.textTheme.bodySmall
-                : theme.textTheme.bodyLarge)
-            ?.copyWith(
-              height: 1.55,
-              color:
-                  widget.color ??
-                  (widget.secondary
-                      ? scheme.onSurfaceVariant
-                      : scheme.onSurface),
-            );
+    final scale = DlTypeScale.of(context);
+    final text = DlType.chatBody(
+      context,
+      scale: widget.secondary ? scale * 0.9 : scale,
+      height: widget.secondary ? 1.55 : 1.62,
+      color:
+          widget.color ??
+          (widget.secondary ? scheme.onSurfaceVariant : scheme.onSurface),
+    );
+    final size = text.fontSize ?? DlType.chatBase;
+    TextStyle heading(double factor) => text.copyWith(
+      fontSize: size * factor,
+      fontWeight: FontWeight.w600,
+      height: 1.35,
+    );
     final markdownTheme = core.ThemeData(
       colorScheme: core.ColorScheme.fromSeed(
         seedColor: scheme.primary,
         brightness: theme.brightness,
       ),
       textTheme: core.TextTheme(
-        bodyMedium: text ?? const TextStyle(fontSize: 14),
+        bodyMedium: text,
         bodyLarge: text,
-        bodySmall: theme.textTheme.bodySmall,
-        headlineSmall: widget.secondary ? text : theme.textTheme.headlineSmall,
-        titleLarge: widget.secondary ? text : theme.textTheme.titleLarge,
-        titleMedium: widget.secondary ? text : theme.textTheme.titleMedium,
+        bodySmall: text.copyWith(fontSize: size * 0.88),
+        headlineSmall: widget.secondary ? text : heading(1.16),
+        titleLarge: widget.secondary ? text : heading(1.1),
+        titleMedium: widget.secondary ? text : heading(1.04),
       ),
     );
     final defaults = MarkdownStyleSheet.fromTheme(markdownTheme);
@@ -116,19 +121,31 @@ class _MessageContentState extends State<MessageContent> {
         [LatexBlockSyntax(), ...md.ExtensionSet.gitHubFlavored.blockSyntaxes],
         [LatexInlineSyntax(), ...md.ExtensionSet.gitHubFlavored.inlineSyntaxes],
       ),
-      builders: {
-        'latex': LatexElementBuilder(textStyle: text ?? const TextStyle()),
-      },
+      builders: {'latex': LatexElementBuilder(textStyle: text)},
       styleSheet: defaults.copyWith(
         p: text,
-        code: theme.textTheme.bodySmall?.copyWith(
-          fontFamily: 'monospace',
+        h1: heading(1.3),
+        h1Padding: const EdgeInsets.only(top: 10),
+        h2: heading(1.18),
+        h3: heading(1.08),
+        listBullet: text,
+        code: DlType.mono(
+          size: size * 0.88,
+          color: scheme.onSurface,
           height: 1.45,
         ),
-        blockSpacing: widget.secondary ? 8 : 12,
+        blockquote: text.copyWith(color: scheme.onSurfaceVariant),
+        blockquoteDecoration: BoxDecoration(
+          border: Border(
+            left: BorderSide(color: scheme.outlineVariant, width: 3),
+          ),
+        ),
+        blockquotePadding: const EdgeInsets.fromLTRB(10, 2, 0, 2),
+        blockSpacing: widget.secondary ? 7 : 10,
+        codeblockPadding: const EdgeInsets.all(11),
         codeblockDecoration: BoxDecoration(
           color: scheme.surfaceContainer,
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: DlShape.radiusSm,
         ),
       ),
       onTapLink: (_, href, _) {
@@ -191,86 +208,108 @@ class _MessageActivityState extends State<MessageActivity> {
     final scheme = theme.colorScheme;
     final canExpand = widget.children.isNotEmpty;
     return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Material(
-        color: scheme.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Semantics(
-              expanded: canExpand ? _expanded : null,
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Semantics(
+            expanded: canExpand ? _expanded : null,
+            button: canExpand,
+            child: Material(
+              type: MaterialType.transparency,
               child: InkWell(
                 onTap: canExpand
                     ? () => setState(() => _expanded = !_expanded)
                     : null,
-                borderRadius: BorderRadius.circular(12),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 10,
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        widget.icon,
-                        size: 17,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                      const SizedBox(width: 9),
-                      Expanded(
-                        child: Text.rich(
-                          TextSpan(
-                            children: [
-                              TextSpan(
-                                text: widget.title,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              if (widget.detail case final detail?)
-                                TextSpan(text: '  ·  $detail'),
-                            ],
-                          ),
-                          style: theme.textTheme.labelMedium?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
+                borderRadius: DlShape.radiusSm,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 30),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 4,
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          widget.icon,
+                          size: 15,
+                          color: widget.failed
+                              ? scheme.error
+                              : scheme.onSurfaceVariant,
                         ),
-                      ),
-                      if (widget.status case final status?)
-                        Padding(
-                          padding: const EdgeInsets.only(left: 8),
-                          child: Text(
-                            status,
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: widget.failed
-                                  ? scheme.error
-                                  : scheme.onSurfaceVariant,
+                        const SizedBox(width: 7),
+                        Flexible(
+                          child: Text.rich(
+                            TextSpan(
+                              children: [
+                                TextSpan(text: widget.title),
+                                if (widget.detail case final detail?
+                                    when detail.isNotEmpty)
+                                  TextSpan(
+                                    text: '  $detail',
+                                    style: TextStyle(
+                                      color: scheme.onSurfaceVariant.withValues(
+                                        alpha: 0.72,
+                                      ),
+                                      fontWeight: FontWeight.w400,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                            style: theme.textTheme.labelMedium?.copyWith(
+                              fontSize: 12.5,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        if (widget.status case final status?)
+                          Padding(
+                            padding: const EdgeInsets.only(left: 6),
+                            child: Text(
+                              status,
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                fontSize: 11,
+                                color: widget.failed
+                                    ? scheme.error
+                                    : scheme.onSurfaceVariant.withValues(
+                                        alpha: 0.8,
+                                      ),
+                              ),
                             ),
                           ),
-                        ),
-                      if (canExpand)
-                        Icon(
-                          _expanded ? Icons.expand_less : Icons.expand_more,
-                          size: 18,
-                        ),
-                    ],
+                        if (canExpand)
+                          AnimatedRotation(
+                            turns: _expanded ? 0.5 : 0,
+                            duration: DlMotion.of(context, DlMotion.standard),
+                            curve: DlMotion.std,
+                            child: Icon(
+                              Icons.expand_more,
+                              size: 16,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
-            if (_expanded && canExpand)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 2, 12, 12),
+          ),
+          if (canExpand)
+            DlReveal(
+              expanded: _expanded,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(4, 2, 4, 8),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: widget.children,
                 ),
               ),
-          ],
-        ),
+            ),
+        ],
       ),
     );
   }

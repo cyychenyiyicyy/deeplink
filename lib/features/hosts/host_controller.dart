@@ -16,6 +16,7 @@ class HostState {
     this.reconnecting = false,
     this.retry = 0,
     this.error,
+    this.composing = false,
   });
 
   final DshHostConnection? connection;
@@ -25,6 +26,9 @@ class HostState {
   final bool reconnecting;
   final int retry;
   final String? error;
+
+  /// 「新对话」：还没建会话，会话页显示空态，发出去才创建。
+  final bool composing;
 
   DshSession? get active =>
       sessions.where((item) => item.id == activeId).firstOrNull;
@@ -38,6 +42,7 @@ class HostState {
     bool reconnecting = false,
     int retry = 0,
     String? error,
+    bool? composing,
   }) => HostState(
     connection: connection ?? this.connection,
     sessions: sessions ?? this.sessions,
@@ -46,6 +51,7 @@ class HostState {
     reconnecting: reconnecting,
     retry: retry,
     error: error,
+    composing: composing ?? this.composing,
   );
 }
 
@@ -148,7 +154,13 @@ class HostController extends Notifier<HostState> with WidgetsBindingObserver {
     if (state.busy || state.reconnecting || connection == null) return;
     final generation = _generation;
     final cache = ref.read(hostCacheProvider);
-    state = state.copyWith(busy: true);
+    state = state.copyWith(
+      busy: true,
+      composing: state.composing,
+      reconnecting: state.reconnecting,
+      retry: state.retry,
+      error: state.error,
+    );
     try {
       final sessions = await ref
           .read(dshClientProvider)
@@ -177,7 +189,13 @@ class HostController extends Notifier<HostState> with WidgetsBindingObserver {
     final cache = ref.read(hostCacheProvider);
     Object? failure;
     for (var attempt = 0; attempt < 5; attempt++) {
-      state = state.copyWith(reconnecting: true, retry: attempt + 1);
+      state = state.copyWith(
+        reconnecting: true,
+        retry: attempt + 1,
+        composing: state.composing,
+        busy: state.busy,
+        error: state.error,
+      );
       await Future<void>.delayed(Duration(seconds: 1 << attempt));
       if (!_current(generation)) return;
       DshHostConnection? replacement;
@@ -217,6 +235,19 @@ class HostController extends Notifier<HostState> with WidgetsBindingObserver {
       reconnecting: state.reconnecting,
       retry: state.retry,
       error: state.error,
+      composing: false,
+    );
+  }
+
+  /// 「新对话」：清空选中，会话页切到空态；真正建会话发生在第一条消息发出时。
+  void startCompose() {
+    state = state.copyWith(
+      clearActive: true,
+      busy: state.busy,
+      reconnecting: state.reconnecting,
+      retry: state.retry,
+      error: state.error,
+      composing: true,
     );
   }
 

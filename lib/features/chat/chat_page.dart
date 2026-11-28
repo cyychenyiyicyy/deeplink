@@ -383,7 +383,7 @@ class _ChatConversationState extends ConsumerState<_ChatConversation> {
                                     size: 16,
                                   ),
                                   label: const Text('联网'),
-                                  tooltip: '发送消息时联网搜索',
+                                  tooltip: '允许模型在需要时搜索',
                                   selected: session.searchEnabled,
                                   onSelected: generating
                                       ? null
@@ -444,42 +444,36 @@ class _MessageTile extends StatelessWidget {
     if (message.role == MessageRole.user) {
       return Align(
         alignment: Alignment.centerRight,
-        child: Padding(
-          padding: const EdgeInsets.only(top: 10, bottom: 8, left: 26),
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: scheme.secondaryContainer,
-              borderRadius: BorderRadius.circular(20),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-              child: MessageContent(
-                message.text,
-                color: scheme.onSecondaryContainer,
-              ),
-            ),
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 520),
+          margin: const EdgeInsets.only(top: 20, bottom: 2, left: 44),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          decoration: BoxDecoration(
+            color: scheme.secondaryContainer,
+            borderRadius: BorderRadius.circular(18),
+          ),
+          child: MessageContent(
+            message.text,
+            color: scheme.onSecondaryContainer,
           ),
         ),
       );
     }
     final status = switch (message.status) {
       ReplyStatus.generating =>
-        message.text.isEmpty && message.search?.running != true ? '正在生成…' : '',
+        message.text.isEmpty && !message.searches.any((item) => item.running)
+            ? '正在生成…'
+            : '',
       ReplyStatus.stopped => '已停止生成',
       ReplyStatus.failed => message.error,
       ReplyStatus.complete => '',
     };
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 4),
+      padding: const EdgeInsets.only(top: 10, bottom: 6),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            '助手',
-            style: theme.textTheme.labelLarge?.copyWith(color: scheme.primary),
-          ),
-          const SizedBox(height: 6),
-          if (message.search case final search?) SearchActivityCard(search),
+          for (final search in message.searches) SearchActivityCard(search),
           if (message.reasoning.isNotEmpty)
             MessageReasoning(
               message.reasoning,

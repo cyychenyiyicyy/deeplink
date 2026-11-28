@@ -10,6 +10,7 @@ import '../models/model_catalog.dart';
 import '../search/web_search.dart';
 import 'chat_models.dart';
 import 'model_api_client.dart';
+import 'model_search_turn.dart';
 
 class ChatState {
   const ChatState({
@@ -315,64 +316,62 @@ class ChatController extends AsyncNotifier<ChatState> {
         throw const ChatApiException('请先在设置中连接模型供应商。');
       }
       if (!abort.isCompleted) {
-        String? evidence;
-        if (session.searchEnabled) {
+        Future<ModelSearchResult> lookup(String query) async {
+          if (abort.isCompleted || !ref.mounted) {
+            return const ModelSearchResult('搜索已停止。', failed: true);
+          }
           final backend = await ref.read(searchPreferencesProvider.future);
-          final prompt = requestMessages.last.text
-              .replaceAll(RegExp(r'\s+'), ' ')
-              .trim();
-          final query = prompt.characters.take(400).toString();
-          if (!abort.isCompleted && ref.mounted) {
-            reply = reply.copyWith(
-              search: SearchActivity(
-                backend: backend,
-                query: query,
-                running: true,
-              ),
-            );
-            liveSession = _sessionById(session.id)
-                .copyWith(messages: [...requestMessages, reply]);
-            unawaited(_update(liveSession, persist: false));
-            try {
-              final key = await switch (backend) {
-                SearchBackend.exa => Future<String?>.value(),
-                SearchBackend.tavily =>
-                  ref.read(searchPreferencesProvider.notifier).tavilyKey(),
-                SearchBackend.deepseek => Future.value(
-                  _accounts['deepseek']?.key,
-                ),
-              };
-              final sources = await ref
-                  .read(webSearchProvider)
-                  .search(backend, query, key: key, abort: abort.future);
-              reply = reply.copyWith(
-                search: SearchActivity(
-                  backend: backend,
-                  query: query,
-                  sources: sources,
-                ),
-              );
-              if (sources.isNotEmpty) evidence = formatSearchEvidence(sources);
-            } catch (error) {
-              reply = reply.copyWith(
-                search: SearchActivity(
-                  backend: backend,
-                  query: query,
-                  error: abort.isCompleted
-                      ? '搜索已停止'
-                      : error is SearchException
-                      ? error.message
-                      : '搜索暂时不可用',
-                ),
-              );
-            }
+          if (abort.isCompleted || !ref.mounted) {
+            return const ModelSearchResult('搜索已停止。', failed: true);
+          }
+          final earlier = reply.searches;
+          void show(SearchActivity search) {
+            reply = reply.copyWith(searches: [...earlier, search]);
             if (ref.mounted) {
               liveSession = _sessionById(session.id)
                   .copyWith(messages: [...requestMessages, reply]);
               unawaited(_update(liveSession, persist: false));
             }
           }
+
+          show(SearchActivity(backend: backend, query: query, running: true));
+          try {
+            final searchKey = await switch (backend) {
+              SearchBackend.exa => Future<String?>.value(),
+              SearchBackend.tavily =>
+                ref.read(searchPreferencesProvider.notifier).tavilyKey(),
+              SearchBackend.deepseek => Future.value(
+                _accounts['deepseek']?.key,
+              ),
+            };
+            if (abort.isCompleted || !ref.mounted) {
+              show(
+                SearchActivity(backend: backend, query: query, error: '搜索已停止'),
+              );
+              return const ModelSearchResult('搜索已停止。', failed: true);
+            }
+            final sources = await ref
+                .read(webSearchProvider)
+                .search(backend, query, key: searchKey, abort: abort.future);
+            show(
+              SearchActivity(backend: backend, query: query, sources: sources),
+            );
+            return ModelSearchResult(
+              sources.isEmpty ? '没有找到相关结果。' : formatSearchEvidence(sources),
+            );
+          } catch (error) {
+            final message = abort.isCompleted
+                ? '搜索已停止'
+                : error is SearchException
+                ? error.message
+                : '搜索暂时不可用';
+            show(
+              SearchActivity(backend: backend, query: query, error: message),
+            );
+            return ModelSearchResult(message, failed: true);
+          }
         }
+
         final model = current.models
             .where((item) => item.id == session.modelId)
             .firstOrNull;
@@ -386,7 +385,7 @@ class ChatController extends AsyncNotifier<ChatState> {
                 key: account.key,
                 endpoint: account.connection.endpoint,
                 sessionId: session.id,
-                searchEvidence: evidence,
+                webSearch: session.searchEnabled ? lookup : null,
                 modelId: session.modelId,
                 effort: effort,
                 messages: _context(requestMessages),
