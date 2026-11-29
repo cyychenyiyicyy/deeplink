@@ -9,6 +9,9 @@ import '../../platform/media_picker.dart';
 import '../../ui/deeplink_ui.dart';
 import '../models/model_picker_page.dart';
 import '../messages/message_content.dart';
+import '../pets/pet_perch.dart';
+import '../pets/pet_stage.dart';
+import '../pets/pet_state.dart';
 import '../search/search_widgets.dart';
 import 'chat_controller.dart';
 import 'chat_models.dart';
@@ -242,6 +245,7 @@ class _ChatConversationState extends ConsumerState<_ChatConversation> {
     text: widget.state.active.draft,
   );
   final _scroll = ScrollController();
+  final _perches = PetPerchRegistry();
 
   @override
   void didUpdateWidget(covariant _ChatConversation oldWidget) {
@@ -252,6 +256,7 @@ class _ChatConversationState extends ConsumerState<_ChatConversation> {
 
   @override
   void dispose() {
+    _perches.dispose();
     _draft.dispose();
     _scroll.dispose();
     super.dispose();
@@ -271,177 +276,206 @@ class _ChatConversationState extends ConsumerState<_ChatConversation> {
 
     return SafeArea(
       top: false,
-      child: Column(
-        children: [
-          Expanded(
-            child: session.messages.isEmpty
-                ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(22),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.chat_outlined,
-                            color: scheme.primary,
-                            size: 32,
-                          ),
-                          const SizedBox(height: 12),
-                          Text(
-                            '开始对话',
-                            textAlign: TextAlign.center,
-                            style: Theme.of(context).textTheme.headlineSmall,
-                          ),
-                          if (!widget.state.hasKey) ...[
-                            const SizedBox(height: 10),
-                            FilledButton.tonal(
-                              onPressed: () => context.go('/settings'),
-                              child: const Text('配置 API Key'),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  )
-                : ListView.builder(
-                    controller: _scroll,
-                    reverse: true,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 10,
-                    ),
-                    itemCount: session.messages.length,
-                    itemBuilder: (context, index) {
-                      final message =
-                          session.messages[session.messages.length - 1 - index];
-                      return Center(
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 720),
-                          child: _MessageTile(
-                            message: message,
-                            onRetry:
-                                index == 0 &&
-                                    canRetry &&
-                                    message.role == MessageRole.assistant
-                                ? () => controller.send(retry: true)
-                                : null,
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 5, 12, 12),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 720),
-              child: Material(
-                color: scheme.surfaceContainerLow,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(24),
-                  side: BorderSide(color: scheme.outlineVariant),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 3, 8, 6),
-                  child: Column(
-                    children: [
-                      if (controller.draftImages.isNotEmpty)
-                        _DraftImages(
-                          paths: controller.draftImages,
-                          onRemove: controller.removeImage,
-                        ),
-                      TextField(
-                        controller: _draft,
-                        minLines: 1,
-                        maxLines: 5,
-                        onChanged: controller.setDraft,
-                        keyboardType: TextInputType.multiline,
-                        textInputAction: TextInputAction.newline,
-                        decoration: const InputDecoration(
-                          hintText: '输入消息',
-                          border: InputBorder.none,
-                          isDense: true,
-                        ),
-                      ),
-                      Row(
-                        children: [
-                          IconButton(
-                            tooltip: '发送图片',
-                            visualDensity: VisualDensity.compact,
-                            iconSize: 19,
-                            onPressed: generating
-                                ? null
-                                : () async {
-                                    final picked =
-                                        await MediaPicker.pickImages();
-                                    if (picked.isEmpty) return;
-                                    controller.addImages([
-                                      for (final item in picked) item.path,
-                                    ]);
-                                  },
-                            icon: const Icon(Icons.image_outlined),
-                          ),
-                          Expanded(
-                            child: Wrap(
-                              spacing: 4,
-                              runSpacing: 2,
-                              crossAxisAlignment: WrapCrossAlignment.center,
+      // 宠物站在输入框（胶囊）的顶边上；这一页的胶囊在输入框里面，所以落点
+      // 就是输入框本身。
+      child: PetPerchScope(
+        registry: _perches,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Column(
+              children: [
+                Expanded(
+                  child: session.messages.isEmpty
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(22),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
                               children: [
-                                DlCapsule(
-                                  dense: true,
-                                  icon: Icons.auto_awesome_outlined,
-                                  trailingIcon: Icons.expand_more,
-                                  label: selectedModel?.name ?? session.modelId,
-                                  onTap: generating
-                                      ? null
-                                      : () => showModelControls(context),
+                                Icon(
+                                  Icons.chat_outlined,
+                                  color: scheme.primary,
+                                  size: 32,
                                 ),
-                                DlCapsule(
-                                  dense: true,
-                                  icon: Icons.travel_explore,
-                                  label: '联网',
-                                  selected: session.searchEnabled,
-                                  onTap: generating
-                                      ? null
-                                      : controller.toggleWebSearch,
+                                const SizedBox(height: 12),
+                                Text(
+                                  '开始对话',
+                                  textAlign: TextAlign.center,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .headlineSmall,
                                 ),
+                                if (!widget.state.hasKey) ...[
+                                  const SizedBox(height: 10),
+                                  FilledButton.tonal(
+                                    onPressed: () => context.go('/settings'),
+                                    child: const Text('配置 API Key'),
+                                  ),
+                                ],
                               ],
                             ),
                           ),
-                          if (generating)
-                            IconButton.filledTonal(
-                              onPressed: controller.stop,
-                              icon: const Icon(Icons.stop_rounded),
-                              tooltip: '停止生成',
-                            )
-                          else
-                            IconButton.filled(
-                              onPressed:
-                                  widget.state.generating ||
-                                      session.draft.trim().isEmpty
-                                  ? null
-                                  : () {
-                                      if (!widget.state.hasKey) {
-                                        context.go('/settings');
-                                        return;
-                                      }
-                                      if (_scroll.hasClients) _scroll.jumpTo(0);
-                                      controller.send();
-                                    },
-                              tooltip: widget.state.generating
-                                  ? '另一个会话正在生成'
-                                  : '发送',
-                              icon: const Icon(Icons.arrow_upward),
-                            ),
-                        ],
+                        )
+                      : ListView.builder(
+                          controller: _scroll,
+                          reverse: true,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 10,
+                          ),
+                          itemCount: session.messages.length,
+                          itemBuilder: (context, index) {
+                            final message = session
+                                .messages[session.messages.length - 1 - index];
+                            return Center(
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  maxWidth: 720,
+                                ),
+                                child: _MessageTile(
+                                  message: message,
+                                  onRetry:
+                                      index == 0 &&
+                                          canRetry &&
+                                          message.role == MessageRole.assistant
+                                      ? () => controller.send(retry: true)
+                                      : null,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                ),
+                PetPerch(
+                  kind: PetPerchKind.composer,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 5, 12, 12),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 720),
+                      child: Material(
+                        color: scheme.surfaceContainerLow,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(24),
+                          side: BorderSide(color: scheme.outlineVariant),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 3, 8, 6),
+                          child: Column(
+                            children: [
+                              if (controller.draftImages.isNotEmpty)
+                                _DraftImages(
+                                  paths: controller.draftImages,
+                                  onRemove: controller.removeImage,
+                                ),
+                              TextField(
+                                controller: _draft,
+                                minLines: 1,
+                                maxLines: 5,
+                                onChanged: controller.setDraft,
+                                keyboardType: TextInputType.multiline,
+                                textInputAction: TextInputAction.newline,
+                                decoration: const InputDecoration(
+                                  hintText: '输入消息',
+                                  border: InputBorder.none,
+                                  isDense: true,
+                                ),
+                              ),
+                              Row(
+                                children: [
+                                  IconButton(
+                                    tooltip: '发送图片',
+                                    visualDensity: VisualDensity.compact,
+                                    iconSize: 19,
+                                    onPressed: generating
+                                        ? null
+                                        : () async {
+                                            final picked =
+                                                await MediaPicker.pickImages();
+                                            if (picked.isEmpty) return;
+                                            controller.addImages([
+                                              for (final item in picked)
+                                                item.path,
+                                            ]);
+                                          },
+                                    icon: const Icon(Icons.image_outlined),
+                                  ),
+                                  Expanded(
+                                    child: Wrap(
+                                      spacing: 4,
+                                      runSpacing: 2,
+                                      crossAxisAlignment:
+                                          WrapCrossAlignment.center,
+                                      children: [
+                                        DlCapsule(
+                                          dense: true,
+                                          icon: Icons.auto_awesome_outlined,
+                                          trailingIcon: Icons.expand_more,
+                                          label:
+                                              selectedModel?.name ??
+                                              session.modelId,
+                                          onTap: generating
+                                              ? null
+                                              : () =>
+                                                    showModelControls(context),
+                                        ),
+                                        DlCapsule(
+                                          dense: true,
+                                          icon: Icons.travel_explore,
+                                          label: '联网',
+                                          selected: session.searchEnabled,
+                                          onTap: generating
+                                              ? null
+                                              : controller.toggleWebSearch,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  if (generating)
+                                    IconButton.filledTonal(
+                                      onPressed: controller.stop,
+                                      icon: const Icon(Icons.stop_rounded),
+                                      tooltip: '停止生成',
+                                    )
+                                  else
+                                    IconButton.filled(
+                                      onPressed:
+                                          widget.state.generating ||
+                                              session.draft.trim().isEmpty
+                                          ? null
+                                          : () {
+                                              if (!widget.state.hasKey) {
+                                                context.go('/settings');
+                                                return;
+                                              }
+                                              if (_scroll.hasClients) {
+                                                _scroll.jumpTo(0);
+                                              }
+                                              controller.send();
+                                            },
+                                      tooltip: widget.state.generating
+                                          ? '另一个会话正在生成'
+                                          : '发送',
+                                      icon: const Icon(Icons.arrow_upward),
+                                    ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
-                    ],
+                    ),
                   ),
                 ),
+              ],
+            ),
+            Positioned.fill(
+              child: PetStage(
+                mood: generating ? PetMood.thinking : PetMood.idle,
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

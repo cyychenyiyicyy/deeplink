@@ -7,6 +7,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../ui/deeplink_ui.dart';
 import '../messages/message_content.dart';
+import '../pets/pet_perch.dart';
+import '../pets/pet_stage.dart';
+import '../pets/pet_state.dart';
 import 'dsh_client.dart';
 import 'dsh_timeline.dart';
 import 'host_cache.dart';
@@ -55,6 +58,7 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
   final _draft = TextEditingController();
   final _scroll = ScrollController();
   final _timeline = DshTimeline();
+  final _perches = PetPerchRegistry();
   late final HostCache _cache;
   late final SessionControls _controls = SessionControls(widget.connection);
   late final DshHostInteractions _interactions = DshHostInteractions(
@@ -665,7 +669,16 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
     unawaited(_approvalSub?.cancel());
     unawaited(_questionSub?.cancel());
     _interactions.dispose();
+    _perches.dispose();
     super.dispose();
+  }
+
+  /// 宠物现在该是什么状态：等人 > 出错 > 正在跑 > 待机。
+  PetMood get _petMood {
+    if (_hasPending) return PetMood.attention;
+    if (_error != null) return PetMood.error;
+    if (_running) return PetMood.thinking;
+    return PetMood.idle;
   }
 
   @override
@@ -685,192 +698,228 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
         child: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: DlSpace.readingWidth),
-            child: Column(
-              children: [
-                if (_loading || host?.reconnecting == true)
-                  const LinearProgressIndicator(minHeight: 2),
-                if (_cached)
-                  _Banner(
-                    text: '正在显示本地历史',
-                    trailing: TextButton(
-                      onPressed: () {
-                        setState(() {
-                          _loading = true;
-                          _error = null;
-                        });
-                        _follow();
-                      },
-                      child: const Text('同步'),
-                    ),
-                  ),
-                if ((host?.error ?? _error) case final value?)
-                  _Banner(
-                    text: value,
-                    error: true,
-                    trailing: TextButton(
-                      onPressed: () {
-                        if (widget.embedded) {
-                          _reconnectHost();
-                        } else {
-                          setState(() {
-                            _loading = true;
-                            _error = null;
-                          });
-                          _follow();
-                        }
-                      },
-                      child: const Text('重连'),
-                    ),
-                  ),
-                Expanded(
-                  child: _composing && rows.isEmpty
-                      ? _NewConversationHint(running: _sending)
-                      : _Messages(
-                          timeline: _timeline,
-                          paging: _paging,
-                          offline: offline,
-                          controller: _scroll,
-                          connection: widget.connection,
-                          session: widget.session,
-                          onOlder: _loadOlder,
-                        ),
-                ),
-                if (widget.readOnly)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.account_tree_outlined,
-                          size: 15,
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                        const SizedBox(width: 7),
-                        Expanded(
-                          child: Text(
-                            '子智能体会话 · 只读，不能给它发消息',
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                            ),
+            // 宠物层盖在上面：落点由下面的 PetPerch 报上来，宠物站在最高的那个
+            // 胶囊的顶边上（输入框上方那排设置胶囊）。
+            child: PetPerchScope(
+              registry: _perches,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  Column(
+                    children: [
+                      if (_loading || host?.reconnecting == true)
+                        const LinearProgressIndicator(minHeight: 2),
+                      if (_cached)
+                        _Banner(
+                          text: '正在显示本地历史',
+                          trailing: TextButton(
+                            onPressed: () {
+                              setState(() {
+                                _loading = true;
+                                _error = null;
+                              });
+                              _follow();
+                            },
+                            child: const Text('同步'),
                           ),
                         ),
-                      ],
-                    ),
-                  ),
-                if (!offline && !widget.readOnly)
-                  AnimatedBuilder(
-                    animation: _controls,
-                    builder: (context, _) => RemoteControlBar(
-                      controls: _controls,
-                      composing: _composing,
-                      enabled: !_sending,
-                    ),
-                  ),
-                if (!offline && _hiddenWaiting > 0 && !_hasPending)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
-                    child: Material(
-                      color: theme.colorScheme.secondaryContainer,
-                      borderRadius: DlShape.radiusSm,
-                      child: InkWell(
-                        borderRadius: DlShape.radiusSm,
-                        onTap: () => setState(_hiddenIds.clear),
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(10, 7, 8, 7),
+                      if ((host?.error ?? _error) case final value?)
+                        _Banner(
+                          text: value,
+                          error: true,
+                          trailing: TextButton(
+                            onPressed: () {
+                              if (widget.embedded) {
+                                _reconnectHost();
+                              } else {
+                                setState(() {
+                                  _loading = true;
+                                  _error = null;
+                                });
+                                _follow();
+                              }
+                            },
+                            child: const Text('重连'),
+                          ),
+                        ),
+                      Expanded(
+                        child: _composing && rows.isEmpty
+                            ? _NewConversationHint(running: _sending)
+                            : _Messages(
+                                timeline: _timeline,
+                                paging: _paging,
+                                offline: offline,
+                                controller: _scroll,
+                                connection: widget.connection,
+                                session: widget.session,
+                                onOlder: _loadOlder,
+                              ),
+                      ),
+                      if (widget.readOnly)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
                           child: Row(
                             children: [
-                              const DlStatusDot(size: 6),
+                              Icon(
+                                Icons.account_tree_outlined,
+                                size: 15,
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
                               const SizedBox(width: 7),
                               Expanded(
                                 child: Text(
-                                  _pendingQuestions.isNotEmpty
-                                      ? '主机在等你回答（$_hiddenWaiting）'
-                                      : '有 $_hiddenWaiting 项等待你确认',
-                                  style: theme.textTheme.labelMedium?.copyWith(
-                                    color:
-                                        theme.colorScheme.onSecondaryContainer,
+                                  '子智能体会话 · 只读，不能给它发消息',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: theme.colorScheme.onSurfaceVariant,
                                   ),
                                 ),
-                              ),
-                              Icon(
-                                Icons.chevron_right,
-                                size: 17,
-                                color: theme.colorScheme.onSecondaryContainer,
                               ),
                             ],
                           ),
                         ),
-                      ),
-                    ),
-                  ),
-                if (!offline && _hasPending)
-                  InteractionPanel(
-                    approval: _nextApproval,
-                    question: _nextApproval == null ? _nextQuestion : null,
-                    onApproval: (allow) => unawaited(_answerApproval(allow)),
-                    onAnswer: (answers) => unawaited(_answerQuestions(answers)),
-                    onSkip: () => setState(() {
-                      final approval = _nextApproval;
-                      final question = _nextQuestion;
-                      if (approval != null) _hiddenIds.add(approval.eventId);
-                      if (question != null) _hiddenIds.add(question.eventId);
-                    }),
-                  ),
-                if (!offline &&
-                    (_timeline.goal != null ||
-                        _timeline.todos.isNotEmpty ||
-                        _timeline.planMode))
-                  _GoalPlanBars(
-                    goal: _timeline.goal,
-                    planMode: _timeline.planMode,
-                    todos: _timeline.todos,
-                  ),
-                if (!offline && !widget.readOnly && _timeline.queued.isNotEmpty)
-                  _QueuedBar(
-                    items: _timeline.queued,
-                    onRemove: (id) => unawaited(_removeQueued(id)),
-                  ),
-                if (_running && !offline && !_composing)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(14, 0, 12, 2),
-                    child: Row(
-                      children: [
-                        const DlStatusDot(size: 6),
-                        const SizedBox(width: 6),
-                        Text(
-                          '主机正在生成…',
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
+                      if (!offline && !widget.readOnly)
+                        PetPerch(
+                          kind: PetPerchKind.capsule,
+                          child: AnimatedBuilder(
+                            animation: _controls,
+                            builder: (context, _) => RemoteControlBar(
+                              controls: _controls,
+                              composing: _composing,
+                              enabled: !_sending,
+                            ),
                           ),
                         ),
-                      ],
+                      if (!offline && _hiddenWaiting > 0 && !_hasPending)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+                          child: Material(
+                            color: theme.colorScheme.secondaryContainer,
+                            borderRadius: DlShape.radiusSm,
+                            child: InkWell(
+                              borderRadius: DlShape.radiusSm,
+                              onTap: () => setState(_hiddenIds.clear),
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(10, 7, 8, 7),
+                                child: Row(
+                                  children: [
+                                    const DlStatusDot(size: 6),
+                                    const SizedBox(width: 7),
+                                    Expanded(
+                                      child: Text(
+                                        _pendingQuestions.isNotEmpty
+                                            ? '主机在等你回答（$_hiddenWaiting）'
+                                            : '有 $_hiddenWaiting 项等待你确认',
+                                        style: theme.textTheme.labelMedium
+                                            ?.copyWith(
+                                              color: theme
+                                                  .colorScheme
+                                                  .onSecondaryContainer,
+                                            ),
+                                      ),
+                                    ),
+                                    Icon(
+                                      Icons.chevron_right,
+                                      size: 17,
+                                      color: theme
+                                          .colorScheme
+                                          .onSecondaryContainer,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (!offline && _hasPending)
+                        InteractionPanel(
+                          approval: _nextApproval,
+                          question: _nextApproval == null
+                              ? _nextQuestion
+                              : null,
+                          onApproval: (allow) =>
+                              unawaited(_answerApproval(allow)),
+                          onAnswer: (answers) =>
+                              unawaited(_answerQuestions(answers)),
+                          onSkip: () => setState(() {
+                            final approval = _nextApproval;
+                            final question = _nextQuestion;
+                            if (approval != null) {
+                              _hiddenIds.add(approval.eventId);
+                            }
+                            if (question != null) {
+                              _hiddenIds.add(question.eventId);
+                            }
+                          }),
+                        ),
+                      if (!offline &&
+                          (_timeline.goal != null ||
+                              _timeline.todos.isNotEmpty ||
+                              _timeline.planMode))
+                        _GoalPlanBars(
+                          goal: _timeline.goal,
+                          planMode: _timeline.planMode,
+                          todos: _timeline.todos,
+                        ),
+                      if (!offline &&
+                          !widget.readOnly &&
+                          _timeline.queued.isNotEmpty)
+                        _QueuedBar(
+                          items: _timeline.queued,
+                          onRemove: (id) => unawaited(_removeQueued(id)),
+                        ),
+                      if (_running && !offline && !_composing)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(14, 0, 12, 2),
+                          child: Row(
+                            children: [
+                              const DlStatusDot(size: 6),
+                              const SizedBox(width: 6),
+                              Text(
+                                '主机正在生成…',
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      if (_pickedImages.isNotEmpty || _pickedFiles.isNotEmpty)
+                        _AttachmentStrip(
+                          images: _pickedImages,
+                          files: _pickedFiles,
+                          onRemoveImage: (item) =>
+                              setState(() => _pickedImages.remove(item)),
+                          onRemoveFile: (item) =>
+                              setState(() => _pickedFiles.remove(item)),
+                        ),
+                      if (!widget.readOnly)
+                        PetPerch(
+                          kind: PetPerchKind.composer,
+                          child: _Composer(
+                            controller: _draft,
+                            enabled: !offline,
+                            sending: _sending,
+                            running: _running && !_composing,
+                            mode: _mode,
+                            onModeChanged: (value) =>
+                                setState(() => _mode = value),
+                            autofocus: _composing,
+                            placeholder: _composing ? '给主机发消息…' : '接着问…',
+                            onChanged: () => _queueCache(),
+                            onSend: () => unawaited(_send()),
+                            onStop: () => unawaited(_send(stop: true)),
+                            onAttach: () => unawaited(_pickAttachments()),
+                          ),
+                        ),
+                    ],
+                  ),
+                  Positioned.fill(
+                    child: PetStage(
+                      mood: host?.error != null ? PetMood.error : _petMood,
                     ),
                   ),
-                if (_pickedImages.isNotEmpty || _pickedFiles.isNotEmpty)
-                  _AttachmentStrip(
-                    images: _pickedImages,
-                    files: _pickedFiles,
-                    onRemoveImage: (item) =>
-                        setState(() => _pickedImages.remove(item)),
-                    onRemoveFile: (item) =>
-                        setState(() => _pickedFiles.remove(item)),
-                  ),
-                if (!widget.readOnly)
-                  _Composer(
-                    controller: _draft,
-                    enabled: !offline,
-                    sending: _sending,
-                    running: _running && !_composing,
-                    mode: _mode,
-                    onModeChanged: (value) => setState(() => _mode = value),
-                    autofocus: _composing,
-                    placeholder: _composing ? '给主机发消息…' : '接着问…',
-                    onChanged: () => _queueCache(),
-                    onSend: () => unawaited(_send()),
-                    onStop: () => unawaited(_send(stop: true)),
-                    onAttach: () => unawaited(_pickAttachments()),
-                  ),
-              ],
+                ],
+              ),
             ),
           ),
         ),

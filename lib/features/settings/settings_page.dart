@@ -7,6 +7,10 @@ import '../chat/chat_controller.dart';
 import '../chat/chat_models.dart';
 import '../chat/model_api_client.dart';
 import '../models/model_catalog.dart';
+import '../pets/pet_library.dart';
+import '../pets/pet_prefs.dart';
+import '../pets/pet_settings_page.dart';
+import '../pets/pet_state.dart';
 import '../search/search_widgets.dart';
 import '../hosts/host_cache_page.dart';
 import '../../data/notification_settings.dart';
@@ -60,6 +64,7 @@ class SettingsPage extends ConsumerWidget {
             ),
             const SizedBox(height: 14),
             const _TextScaleTile(),
+            const _PetTile(),
             const SearchSettingsTile(),
             ListTile(
               leading: const Icon(Icons.storage_outlined),
@@ -353,6 +358,28 @@ class _TextScaleTile extends ConsumerWidget {
           await ref.read(chatTextScaleProvider.notifier).save(picked);
         }
       },
+    );
+  }
+}
+
+/// 设置 › 宠物：现在选的哪只、多大，点进去改。
+class _PetTile extends ConsumerWidget {
+  const _PetTile();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final prefs = ref.watch(petPrefsProvider).value ?? const PetPrefs();
+    final pack = ref.watch(currentPetPackProvider).value;
+    final name = prefs.enabled ? (pack?.name ?? '读取中…') : '不显示';
+    final size = prefs.size == PetSize.custom
+        ? '自定义 ${customHeightLabel(prefs.customHeight)}'
+        : prefs.size.label;
+    return ListTile(
+      leading: const Icon(Icons.pets_outlined),
+      title: const Text('宠物'),
+      subtitle: Text(prefs.enabled ? '$name · $size' : name),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: () => PetSettingsPage.open(context),
     );
   }
 }

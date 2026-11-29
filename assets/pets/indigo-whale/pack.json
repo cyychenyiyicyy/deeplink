@@ -1,0 +1,304 @@
+{
+  "schema": 1,
+  "id": "indigo-whale",
+  "name": "靛蓝小鲸",
+  "author": "Deeplink",
+  "license": "随 Deeplink 一起发布",
+  "source": "tool/make_pets.py 生成",
+  "pixelArt": true,
+  "scale": 1,
+  "canvas": {
+    "w": 44,
+    "h": 36
+  },
+  "anchor": {
+    "x": 22,
+    "baseline": 30
+  },
+  "contentBox": {
+    "x": 8,
+    "y": 14,
+    "w": 28,
+    "h": 16
+  },
+  "animations": {
+    "idle": {
+      "sheet": "idle.png",
+      "frameW": 44,
+      "frameH": 36,
+      "cols": 8,
+      "box": {
+        "x": 0,
+        "y": 0,
+        "w": 44,
+        "h": 36
+      },
+      "loop": true,
+      "frames": [
+        {
+          "i": 0,
+          "ms": 110
+        },
+        {
+          "i": 1,
+          "ms": 110
+        },
+        {
+          "i": 2,
+          "ms": 110
+        },
+        {
+          "i": 3,
+          "ms": 110
+        },
+        {
+          "i": 4,
+          "ms": 110
+        },
+        {
+          "i": 5,
+          "ms": 110
+        },
+        {
+          "i": 6,
+          "ms": 110
+        },
+        {
+          "i": 7,
+          "ms": 110
+        }
+      ]
+    },
+    "thinking": {
+      "sheet": "thinking.png",
+      "frameW": 44,
+      "frameH": 36,
+      "cols": 8,
+      "box": {
+        "x": 0,
+        "y": 0,
+        "w": 44,
+        "h": 36
+      },
+      "loop": true,
+      "frames": [
+        {
+          "i": 0,
+          "ms": 110
+        },
+        {
+          "i": 1,
+          "ms": 110
+        },
+        {
+          "i": 2,
+          "ms": 110
+        },
+        {
+          "i": 3,
+          "ms": 110
+        },
+        {
+          "i": 4,
+          "ms": 110
+        },
+        {
+          "i": 5,
+          "ms": 110
+        },
+        {
+          "i": 6,
+          "ms": 110
+        },
+        {
+          "i": 7,
+          "ms": 110
+        }
+      ]
+    },
+    "attention": {
+      "sheet": "attention.png",
+      "frameW": 44,
+      "frameH": 36,
+      "cols": 6,
+      "box": {
+        "x": 0,
+        "y": 0,
+        "w": 44,
+        "h": 36
+      },
+      "loop": true,
+      "frames": [
+        {
+          "i": 0,
+          "ms": 150
+        },
+        {
+          "i": 1,
+          "ms": 150
+        },
+        {
+          "i": 2,
+          "ms": 150
+        },
+        {
+          "i": 3,
+          "ms": 150
+        },
+        {
+          "i": 4,
+          "ms": 150
+        },
+        {
+          "i": 5,
+          "ms": 150
+        }
+      ]
+    },
+    "error": {
+      "sheet": "error.png",
+      "frameW": 44,
+      "frameH": 36,
+      "cols": 6,
+      "box": {
+        "x": 0,
+        "y": 0,
+        "w": 44,
+        "h": 36
+      },
+      "loop": true,
+      "frames": [
+        {
+          "i": 0,
+          "ms": 90
+        },
+        {
+          "i": 1,
+          "ms": 90
+        },
+        {
+          "i": 2,
+          "ms": 90
+        },
+        {
+          "i": 3,
+          "ms": 90
+        },
+        {
+          "i": 4,
+          "ms": 90
+        },
+        {
+          "i": 5,
+          "ms": 90
+        }
+      ]
+    },
+    "happy": {
+      "sheet": "happy.png",
+      "frameW": 44,
+      "frameH": 36,
+      "cols": 8,
+      "box": {
+        "x": 0,
+        "y": 0,
+        "w": 44,
+        "h": 36
+      },
+      "loop": false,
+      "frames": [
+        {
+          "i": 0,
+          "ms": 70
+        },
+        {
+          "i": 1,
+          "ms": 70
+        },
+        {
+          "i": 2,
+          "ms": 70
+        },
+        {
+          "i": 3,
+          "ms": 70
+        },
+        {
+          "i": 4,
+          "ms": 70
+        },
+        {
+          "i": 5,
+          "ms": 70
+        },
+        {
+          "i": 6,
+          "ms": 70
+        },
+        {
+          "i": 7,
+          "ms": 70
+        }
+      ]
+    },
+    "sleeping": {
+      "sheet": "sleeping.png",
+      "frameW": 44,
+      "frameH": 36,
+      "cols": 6,
+      "box": {
+        "x": 0,
+        "y": 0,
+        "w": 44,
+        "h": 36
+      },
+      "loop": true,
+      "frames": [
+        {
+          "i": 0,
+          "ms": 200
+        },
+        {
+          "i": 1,
+          "ms": 200
+        },
+        {
+          "i": 2,
+          "ms": 200
+        },
+        {
+          "i": 3,
+          "ms": 200
+        },
+        {
+          "i": 4,
+          "ms": 200
+        },
+        {
+          "i": 5,
+          "ms": 200
+        }
+      ]
+    }
+  },
+  "states": {
+    "idle": [
+      "idle"
+    ],
+    "thinking": [
+      "thinking"
+    ],
+    "attention": [
+      "attention"
+    ],
+    "error": [
+      "error"
+    ],
+    "happy": [
+      "happy"
+    ],
+    "sleeping": [
+      "sleeping"
+    ]
+  }
+}
