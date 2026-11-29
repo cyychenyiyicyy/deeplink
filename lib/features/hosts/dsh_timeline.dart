@@ -15,6 +15,7 @@ class DshTimelineRow {
     this.turn = '',
     this.state = '',
     this.files = const [],
+    this.images = const [],
   });
   final String id;
   final DshRowKind kind;
@@ -26,6 +27,7 @@ class DshTimelineRow {
   final String turn;
   final String state;
   final List<DshDeliveredFile> files;
+  final List<DshImage> images;
 
   DshTimelineRow copyWith({
     String? title,
@@ -34,6 +36,7 @@ class DshTimelineRow {
     String? reasoning,
     String? detail,
     String? state,
+    List<DshImage>? images,
   }) => DshTimelineRow(
     id: id,
     kind: kind,
@@ -45,6 +48,7 @@ class DshTimelineRow {
     input: input ?? this.input,
     reasoning: reasoning ?? this.reasoning,
     state: state ?? this.state,
+    images: images ?? this.images,
   );
 }
 
@@ -52,6 +56,31 @@ class DshDeliveredFile {
   const DshDeliveredFile(this.path, this.description);
   final String path;
   final String description;
+}
+
+/// 远程消息里的一张图片（要再走 session/attachment 取字节）。
+class DshImage {
+  const DshImage(this.attachmentId, this.mediaType, this.name, this.raw);
+  final String attachmentId;
+  final String mediaType;
+  final String name;
+  final Map raw;
+
+  static DshImage? parse(Object? part) {
+    if (part is! Map || part['type'] != 'image') return null;
+    final attachment = part['attachment'];
+    if (attachment is! Map) return null;
+    final id = attachment['attachmentId'];
+    if (id is! String || id.isEmpty) return null;
+    final media = attachment['mediaType'];
+    final name = attachment['name'];
+    return DshImage(
+      id,
+      media is String && media.isNotEmpty ? media : 'image/png',
+      name is String ? name : '',
+      attachment,
+    );
+  }
 }
 
 /// 一条排队中的消息（还没被这一轮消化）。
@@ -365,6 +394,7 @@ class DshTimeline {
             reasoning: reasoning.isEmpty
                 ? previous?.reasoning ?? ''
                 : reasoning,
+            images: _imagesOf(raw),
           );
         }
         // assistant/message 里的 tool-call part 是工具行的第三个入口：
@@ -602,6 +632,7 @@ class DshTimeline {
           ? previous?.input ?? ''
           : _detail(shownArguments),
       text: finished ? output : previous?.text ?? '',
+      images: finished ? _imagesOf(content) : previous?.images ?? const [],
       detail:
           _text(view?['description'] ?? view?['cwd'] ?? data['summary']) ??
           previous?.detail ??
@@ -749,6 +780,11 @@ String? _goalText(Map data) {
 String _step(Map data) => '${data['turn'] ?? '?'}/${data['step'] ?? '?'}';
 String? _text(Object? value) =>
     value is String && value.isNotEmpty ? value : null;
+
+List<DshImage> _imagesOf(Object? value) {
+  if (value is! List) return const [];
+  return [for (final part in value) ?DshImage.parse(part)];
+}
 
 String _content(Object? value, {bool reasoning = false}) {
   if (value is String) return reasoning ? '' : value;

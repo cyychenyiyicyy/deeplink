@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../ui/deeplink_ui.dart';
@@ -14,6 +15,7 @@ import 'host_tools_page.dart';
 import 'host_interactions.dart';
 import 'host_ui.dart';
 import 'interaction_panel.dart';
+import '../../platform/media_picker.dart';
 import 'session_control_sheets.dart';
 import 'session_controls.dart';
 import 'workspace_files.dart';
@@ -71,6 +73,8 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
   bool _paging = false;
   bool _applied = false;
   RemoteSendMode _mode = RemoteSendMode.steer;
+  final _pickedImages = <PickedMedia>[];
+  final _pickedFiles = <PickedMedia>[];
   int _generation = 0;
   String? _error;
   bool _cached = false;
@@ -118,6 +122,81 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
       _pendingQuestions.add(request);
       setState(() {});
     });
+  }
+
+  Future<void> _pickAttachments() async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheet) => SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.image_outlined),
+              title: const Text('图片'),
+              subtitle: const Text('会先压缩，最多 4 张'),
+              onTap: () => Navigator.of(sheet).pop('image'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.attach_file),
+              title: const Text('文件'),
+              subtitle: const Text('主机支持时才可用，超过 20MB 跳过'),
+              onTap: () => Navigator.of(sheet).pop('file'),
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || !mounted) return;
+    if (choice == 'image') {
+      final picked = await MediaPicker.pickImages(max: 4);
+      if (picked.isEmpty || !mounted) return;
+      setState(() {
+        _pickedImages.addAll(picked.take(4 - _pickedImages.length));
+      });
+    } else {
+      final picked = await MediaPicker.pickFiles(max: 3);
+      if (picked.isEmpty || !mounted) return;
+      setState(() {
+        _pickedFiles.addAll(picked.take(3 - _pickedFiles.length));
+      });
+    }
+  }
+
+  /// 把待发附件变成 prompt 的 content 块：图片直接 base64，文件先换回执。
+  Future<List<Map<String, Object?>>> _attachmentBlocks(
+    DshSession session,
+  ) async {
+    final blocks = <Map<String, Object?>>[];
+    for (final image in _pickedImages) {
+      try {
+        final bytes = await image.file.readAsBytes();
+        blocks.add({
+          'type': 'image',
+          'mediaType': image.mime,
+          'data': base64Encode(bytes),
+          if (image.name.isNotEmpty) 'name': image.name,
+        });
+      } catch (_) {
+        continue;
+      }
+    }
+    for (final file in _pickedFiles) {
+      try {
+        final receipt = await widget.connection.uploadFile(
+          session,
+          bytes: await file.file.readAsBytes(),
+          name: file.name,
+        );
+        blocks.add({'type': 'file', 'receiptId': receipt});
+      } catch (error) {
+        if (mounted) showHostError(context, error);
+      }
+    }
+    return blocks;
   }
 
   /// 审批 / 提问都显示在会话页内部（输入框上方），不占全屏。
@@ -536,11 +615,19 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
       if (running && mode == RemoteSendMode.interrupt) {
         await widget.connection.stop(session);
       }
+      final blocks = await _attachmentBlocks(session);
       await widget.connection.prompt(
         session,
         text,
         mode: running && mode == RemoteSendMode.steer ? 'steer' : 'queue',
+        blocks: blocks,
       );
+      if (mounted) {
+        setState(() {
+          _pickedImages.clear();
+          _pickedFiles.clear();
+        });
+      }
       if (running && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -759,6 +846,15 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
                       ],
                     ),
                   ),
+                if (_pickedImages.isNotEmpty || _pickedFiles.isNotEmpty)
+                  _AttachmentStrip(
+                    images: _pickedImages,
+                    files: _pickedFiles,
+                    onRemoveImage: (item) =>
+                        setState(() => _pickedImages.remove(item)),
+                    onRemoveFile: (item) =>
+                        setState(() => _pickedFiles.remove(item)),
+                  ),
                 if (!widget.readOnly)
                   _Composer(
                     controller: _draft,
@@ -772,6 +868,7 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
                     onChanged: () => _queueCache(),
                     onSend: () => unawaited(_send()),
                     onStop: () => unawaited(_send(stop: true)),
+                    onAttach: () => unawaited(_pickAttachments()),
                   ),
               ],
             ),
@@ -1129,6 +1226,289 @@ class _QueuedBar extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// 待发附件：图片缩略图 + 文件胶囊，可逐个移除。
+class _AttachmentStrip extends StatelessWidget {
+  const _AttachmentStrip({
+    required this.images,
+    required this.files,
+    required this.onRemoveImage,
+    required this.onRemoveFile,
+  });
+
+  final List<PickedMedia> images;
+  final List<PickedMedia> files;
+  final ValueChanged<PickedMedia> onRemoveImage;
+  final ValueChanged<PickedMedia> onRemoveFile;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+      child: SizedBox(
+        height: 58,
+        child: ListView(
+          scrollDirection: Axis.horizontal,
+          children: [
+            for (final image in images)
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: _AttachmentChip(
+                  onRemove: () => onRemoveImage(image),
+                  child: ClipRRect(
+                    borderRadius: DlShape.radiusSm,
+                    child: Image.file(
+                      image.file,
+                      width: 52,
+                      height: 52,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => Container(
+                        width: 52,
+                        height: 52,
+                        color: scheme.surfaceContainerHigh,
+                        child: Icon(
+                          Icons.broken_image_outlined,
+                          size: 16,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            for (final file in files)
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: _AttachmentChip(
+                  onRemove: () => onRemoveFile(file),
+                  child: Container(
+                    height: 52,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    decoration: BoxDecoration(
+                      color: scheme.surfaceContainerHigh,
+                      borderRadius: DlShape.radiusSm,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.insert_drive_file_outlined,
+                          size: 15,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 6),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 140),
+                          child: Text(
+                            file.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AttachmentChip extends StatelessWidget {
+  const _AttachmentChip({required this.child, required this.onRemove});
+
+  final Widget child;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        child,
+        Positioned(
+          right: -4,
+          top: -4,
+          child: InkWell(
+            onTap: onRemove,
+            customBorder: const CircleBorder(),
+            child: Container(
+              width: 18,
+              height: 18,
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerHighest,
+                shape: BoxShape.circle,
+                border: Border.all(color: scheme.outlineVariant),
+              ),
+              child: Icon(Icons.close, size: 12, color: scheme.onSurface),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// 远程消息里的图片：按需向主机要字节（session/attachment）。
+class _RemoteImage extends StatefulWidget {
+  const _RemoteImage({
+    required this.connection,
+    required this.sessionId,
+    required this.image,
+  });
+
+  final DshHostConnection connection;
+  final String sessionId;
+  final DshImage image;
+
+  @override
+  State<_RemoteImage> createState() => _RemoteImageState();
+}
+
+class _RemoteImageState extends State<_RemoteImage> {
+  late final Future<Uint8List?> _bytes = _load();
+
+  Future<Uint8List?> _load() async {
+    final request = {
+      'sessionId': widget.sessionId,
+      'attachmentId': widget.image.attachmentId,
+    };
+    for (final payload in [
+      <String, Object?>{...request, 'attachment': widget.image.raw},
+      request,
+    ]) {
+      try {
+        final value = await widget.connection.call('session/attachment', {
+          'request': payload,
+        });
+        if (value case {'data': final String data}) return base64Decode(data);
+      } catch (_) {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  void _open(BuildContext context) {
+    showDialog<void>(
+      context: context,
+      builder: (dialog) => Dialog(
+        backgroundColor: Colors.black,
+        insetPadding: const EdgeInsets.all(12),
+        child: FutureBuilder<Uint8List?>(
+          future: _bytes,
+          builder: (context, snapshot) => snapshot.data == null
+              ? const SizedBox(
+                  height: 200,
+                  child: Center(child: Text('图片加载失败')),
+                )
+              : InteractiveViewer(
+                  child: Image.memory(snapshot.data!, fit: BoxFit.contain),
+                ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return FutureBuilder<Uint8List?>(
+      future: _bytes,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return Container(
+            width: 160,
+            height: 120,
+            decoration: BoxDecoration(
+              color: scheme.surfaceContainerHigh,
+              borderRadius: DlShape.radiusSm,
+            ),
+            child: const Center(
+              child: SizedBox.square(
+                dimension: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            ),
+          );
+        }
+        final bytes = snapshot.data;
+        if (bytes == null) {
+          return Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: scheme.surfaceContainerHigh,
+              borderRadius: DlShape.radiusSm,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.broken_image_outlined,
+                  size: 15,
+                  color: scheme.onSurfaceVariant,
+                ),
+                const SizedBox(width: 6),
+                Text('图片加载失败', style: Theme.of(context).textTheme.bodySmall),
+              ],
+            ),
+          );
+        }
+        return GestureDetector(
+          onTap: () => _open(context),
+          child: ClipRRect(
+            borderRadius: DlShape.radiusSm,
+            child: Image.memory(
+              bytes,
+              height: 180,
+              fit: BoxFit.cover,
+              errorBuilder: (_, _, _) => const SizedBox.shrink(),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// 一组图片。
+class _ImageStrip extends StatelessWidget {
+  const _ImageStrip({
+    required this.images,
+    required this.connection,
+    required this.sessionId,
+  });
+
+  final List<DshImage> images;
+  final DshHostConnection connection;
+  final String? sessionId;
+
+  @override
+  Widget build(BuildContext context) {
+    if (images.isEmpty || sessionId == null) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: [
+          for (final image in images)
+            _RemoteImage(
+              connection: connection,
+              sessionId: sessionId!,
+              image: image,
+            ),
+        ],
       ),
     );
   }
@@ -1580,9 +1960,18 @@ class _TimelineItem extends StatelessWidget {
               color: scheme.secondaryContainer,
               borderRadius: DlShape.radiusLg,
             ),
-            child: MessageContent(
-              line.text,
-              color: scheme.onSecondaryContainer,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (line.text.isNotEmpty)
+                  MessageContent(line.text, color: scheme.onSecondaryContainer),
+                _ImageStrip(
+                  images: line.images,
+                  connection: connection,
+                  sessionId: session?.id,
+                ),
+              ],
             ),
           ),
         );
@@ -1597,6 +1986,11 @@ class _TimelineItem extends StatelessWidget {
               ),
             if (line.text.isNotEmpty)
               MessageContent(line.text, streaming: line.state == 'streaming'),
+            _ImageStrip(
+              images: line.images,
+              connection: connection,
+              sessionId: session?.id,
+            ),
           ],
         );
       case DshRowKind.delivery:
@@ -1607,7 +2001,11 @@ class _TimelineItem extends StatelessWidget {
               openWorkspaceFile(context, connection, session!, file.path),
         );
       case DshRowKind.tool:
-        return _ToolView(line: line);
+        return _ToolView(
+          line: line,
+          connection: connection,
+          sessionId: session?.id,
+        );
       case DshRowKind.context:
       case DshRowKind.notice:
         return MessageActivity(
@@ -1628,9 +2026,15 @@ class _TimelineItem extends StatelessWidget {
 
 /// 工具行：32 高一行，展开是等宽代码井。
 class _ToolView extends StatefulWidget {
-  const _ToolView({required this.line});
+  const _ToolView({
+    required this.line,
+    required this.connection,
+    required this.sessionId,
+  });
 
   final DshTimelineRow line;
+  final DshHostConnection connection;
+  final String? sessionId;
 
   @override
   State<_ToolView> createState() => _ToolViewState();
@@ -1855,6 +2259,12 @@ class _ToolViewState extends State<_ToolView> {
                     if (line.input.isNotEmpty) const SizedBox(height: 6),
                     _CodeWell(label: '结果', text: line.text),
                   ],
+                  if (line.images.isNotEmpty)
+                    _ImageStrip(
+                      images: line.images,
+                      connection: widget.connection,
+                      sessionId: widget.sessionId,
+                    ),
                 ],
               ),
             ),
@@ -2043,6 +2453,7 @@ class _Composer extends StatefulWidget {
     required this.onChanged,
     required this.onSend,
     required this.onStop,
+    this.onAttach,
   });
 
   final TextEditingController controller;
@@ -2056,6 +2467,7 @@ class _Composer extends StatefulWidget {
   final VoidCallback onChanged;
   final VoidCallback onSend;
   final VoidCallback onStop;
+  final VoidCallback? onAttach;
 
   @override
   State<_Composer> createState() => _ComposerState();
@@ -2101,6 +2513,19 @@ class _ComposerState extends State<_Composer> {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
+            if (widget.onAttach case final onAttach?) ...[
+              SizedBox.square(
+                dimension: 30,
+                child: IconButton(
+                  tooltip: '添加图片或文件',
+                  padding: EdgeInsets.zero,
+                  iconSize: 19,
+                  onPressed: widget.enabled ? onAttach : null,
+                  icon: const Icon(Icons.add),
+                ),
+              ),
+              const SizedBox(width: 4),
+            ],
             Expanded(
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 7),

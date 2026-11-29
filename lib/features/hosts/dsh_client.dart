@@ -228,6 +228,7 @@ class DshHostConnection {
     String text, {
     String? requestId,
     String mode = 'queue',
+    List<Map<String, Object?>> blocks = const [],
   }) async {
     await call('session/prompt', {
       'request': {
@@ -235,10 +236,26 @@ class DshHostConnection {
         'sessionId': session.id,
         'mode': mode,
         'content': [
-          {'type': 'text', 'text': text},
+          if (text.isNotEmpty) {'type': 'text', 'text': text},
+          ...blocks,
         ],
       },
     });
+  }
+
+  /// 把文件传进会话，换一个 receipt 用于 prompt 的 file 块。
+  /// 主机不支持时会抛 [DshException]（由调用方提示）。
+  Future<String> uploadFile(
+    DshSession session, {
+    required List<int> bytes,
+    required String name,
+  }) async {
+    final value = await call('fileUploads/upload', {
+      'agentId': session.id,
+      'request': {'data': base64Encode(bytes), 'name': name},
+    });
+    if (value case {'receiptId': final String id} when id.isNotEmpty) return id;
+    throw const DshException('主机没有返回上传回执。');
   }
 
   /// session/projections：不激活会话的只读快照，值里含 title / subagentCatalog 等。
