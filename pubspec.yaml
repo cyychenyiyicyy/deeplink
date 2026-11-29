@@ -1,7 +1,7 @@
 name: deeplink
 description: A Material 3 client for model APIs and remote DSH hosts.
 publish_to: none
-version: 0.2.0-dev.12+13
+version: 0.2.0-dev.13+14
 
 environment:
   sdk: ^3.13.0
