@@ -34,20 +34,14 @@ class PetLibrary {
   /// 宠物库根目录（测试里换成临时目录）。
   final Future<Directory> Function() _root;
 
-  /// 整个 zip 的上限。
-  static const int archiveByteCap = 8 * 1024 * 1024;
-
-  /// pack.json 的上限。
+  /// 上限照 dsh-Go 的宠物包规则（`pet_pack_rules.g.dart`）：整包 64MB、
+  /// manifest 256KB、单表 8MB、表合计 48MB、最多 64 张。宠物包是用户自己挑的，
+  /// 卡得太死只会挡住正常素材。
+  static const int archiveByteCap = 64 * 1024 * 1024;
   static const int packByteCap = 256 * 1024;
-
-  /// 单张表的上限。
-  static const int sheetByteCap = 6 * 1024 * 1024;
-
-  /// 所有表加起来的上限。
-  static const int sheetsByteCap = 32 * 1024 * 1024;
-
-  /// 表最多几张。
-  static const int sheetCountCap = 48;
+  static const int sheetByteCap = 8 * 1024 * 1024;
+  static const int sheetsByteCap = 48 * 1024 * 1024;
+  static const int sheetCountCap = 64;
 
   /// 库里所有能读出来的宠物，先装的在前。
   Future<List<PetPack>> list() async {

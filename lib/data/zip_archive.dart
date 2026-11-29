@@ -41,8 +41,8 @@ final class ZipArchive {
   /// 整包上限，调用方再按自己的预算收紧。
   static const int defaultMaxBytes = 64 * 1024 * 1024;
 
-  /// 条目数上限：宠物包只有 manifest 和几张表。
-  static const int defaultMaxEntries = 1024;
+  /// 条目数上限，跟 dsh-Go 的宠物包规则一致。
+  static const int defaultMaxEntries = 256;
 
   /// 解析整包。条目名重复时后者覆盖前者（与解压顺序一致）。
   static ZipArchive read(Uint8List bytes) {

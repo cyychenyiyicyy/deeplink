@@ -21,6 +21,7 @@ import 'interaction_panel.dart';
 import '../../platform/media_picker.dart';
 import 'session_control_sheets.dart';
 import 'session_controls.dart';
+import 'running_status.dart';
 import 'workspace_files.dart';
 
 /// 远程会话页。
@@ -868,20 +869,8 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
                           onRemove: (id) => unawaited(_removeQueued(id)),
                         ),
                       if (_running && !offline && !_composing)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(14, 0, 12, 2),
-                          child: Row(
-                            children: [
-                              const DlStatusDot(size: 6),
-                              const SizedBox(width: 6),
-                              Text(
-                                '主机正在生成…',
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: theme.colorScheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
-                          ),
+                        RunningStatusLine(
+                          phase: runningPhaseOf(_timeline.rows),
                         ),
                       if (_pickedImages.isNotEmpty || _pickedFiles.isNotEmpty)
                         _AttachmentStrip(

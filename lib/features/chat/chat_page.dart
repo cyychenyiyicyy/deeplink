@@ -470,8 +470,14 @@ class _ChatConversationState extends ConsumerState<_ChatConversation> {
               ],
             ),
             Positioned.fill(
-              child: PetStage(
-                mood: generating ? PetMood.thinking : PetMood.idle,
+              // 跟内容同宽（平板上内容居中收成 720），宠物就在这一段里左右走。
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 720),
+                  child: PetStage(
+                    mood: generating ? PetMood.thinking : PetMood.idle,
+                  ),
+                ),
               ),
             ),
           ],

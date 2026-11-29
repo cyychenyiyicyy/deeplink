@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -29,6 +30,9 @@ class PetStage extends ConsumerStatefulWidget {
 class _PetStageState extends ConsumerState<PetStage> {
   PetPerchRegistry? _registry;
   PetPerchSpot? _spot;
+
+  /// 整条对话容器的宽度：宠物就在这个范围里左右走。
+  double? _stageWidth;
 
   /// 拖动过程中的站位（0–1）；松手后落盘再清掉。
   double? _dragPosition;
@@ -113,8 +117,12 @@ class _PetStageState extends ConsumerState<PetStage> {
     final stage = context.findRenderObject();
     if (stage is! RenderBox || !stage.hasSize) return;
     final spot = _registry?.topmost(stage);
-    if (spot == _spot) return;
-    setState(() => _spot = spot);
+    final width = stage.size.width;
+    if (spot == _spot && width == _stageWidth) return;
+    setState(() {
+      _spot = spot;
+      _stageWidth = width;
+    });
   }
 
   @override
@@ -133,9 +141,24 @@ class _PetStageState extends ConsumerState<PetStage> {
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final scale = pack.scaleFor(prefs.bodyHeight, dpr);
     final position = (_dragPosition ?? prefs.position).clamp(0.0, 1.0);
-    final footX = spot.rect.width * position;
     final mood = _tapMood ?? widget.mood;
     final canTap = pack.hasState(PetMood.happy.name);
+
+    // 左右能走的是**整个对话容器**，不是脚下那条胶囊：0 贴左、1 贴右，
+    // 中间任意位置都能停。胶囊只负责高度（脚踩在它的顶边上）。
+    final stageWidth = _stageWidth ?? spot.rect.width;
+    final petWidth = pack.canvas.width * scale;
+    final travel = math.max(0.0, stageWidth - petWidth);
+    final petLeft = travel == 0 ? 0.0 : position * travel;
+    // follower 的坐标原点是胶囊左上角，换算成相对它的偏移量。
+    final leftOffset = petLeft - spot.rect.left;
+    // 气泡挂在宠物头上；靠边站的时候把它拉回容器里，别被屏幕切掉。
+    const bubbleHalf = 90.0;
+    final bubbleCenter = petLeft + petWidth / 2;
+    final clampedCenter = stageWidth <= bubbleHalf * 2
+        ? stageWidth / 2
+        : bubbleCenter.clamp(bubbleHalf, stageWidth - bubbleHalf);
+    final bubbleOffset = clampedCenter - spot.rect.left;
 
     return SizedBox.expand(
       child: Stack(
@@ -145,17 +168,14 @@ class _PetStageState extends ConsumerState<PetStage> {
           CompositedTransformFollower(
             link: spot.link,
             showWhenUnlinked: false,
-            offset: Offset(
-              footX - pack.anchorX * scale,
-              -pack.baseline * scale,
-            ),
+            offset: Offset(leftOffset, -pack.baseline * scale),
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: canTap ? _tap : null,
               onLongPress: _menu,
               onHorizontalDragStart: _dragStart,
               onHorizontalDragUpdate: (details) =>
-                  _dragUpdate(details.delta.dx, spot.rect.width),
+                  _dragUpdate(details.delta.dx, travel),
               onHorizontalDragEnd: (_) => _dragEnd(),
               onHorizontalDragCancel: _dragEnd,
               child: PetSprite(
@@ -179,7 +199,7 @@ class _PetStageState extends ConsumerState<PetStage> {
               targetAnchor: Alignment.topLeft,
               followerAnchor: Alignment.bottomCenter,
               offset: Offset(
-                footX,
+                bubbleOffset,
                 (pack.contentBox.top - pack.baseline) * scale - 3,
               ),
               child: _Bubble(text: text, onTap: _dismissBubble),
@@ -211,12 +231,10 @@ class _PetStageState extends ConsumerState<PetStage> {
     _dragPosition = ref.read(petPrefsProvider).value?.position;
   }
 
-  void _dragUpdate(double delta, double perchWidth) {
-    if (perchWidth <= 0) return;
+  void _dragUpdate(double delta, double travel) {
+    if (travel <= 0) return;
     final current = _dragPosition ?? PetPrefs.defaultPosition;
-    setState(
-      () => _dragPosition = (current + delta / perchWidth).clamp(0.0, 1.0),
-    );
+    setState(() => _dragPosition = (current + delta / travel).clamp(0.0, 1.0));
   }
 
   void _dragEnd() {

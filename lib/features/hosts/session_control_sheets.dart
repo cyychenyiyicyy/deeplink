@@ -42,51 +42,56 @@ class RemoteControlBar extends StatelessWidget {
         ),
       );
     }
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      padding: const EdgeInsets.fromLTRB(DlSpace.md, 0, DlSpace.md, 4),
-      child: Row(
-        children: [
-          if (composing && controls.hasPresets) ...[
+    // 横向 SingleChildScrollView 会缩到内容宽度，放在 Column 里（默认居中）就
+    // 变成「胶囊居中」了。撑满一行，胶囊始终贴着左边。
+    return SizedBox(
+      width: double.infinity,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(DlSpace.md, 0, DlSpace.md, 4),
+        child: Row(
+          children: [
+            if (composing && controls.hasPresets) ...[
+              DlCapsule(
+                dense: true,
+                icon: Icons.tune,
+                label: controls.presetLabel,
+                onTap: enabled
+                    ? () => showRemotePresetSheet(context, controls)
+                    : null,
+              ),
+              const SizedBox(width: 6),
+            ],
+            if (composing) ...[
+              DlCapsule(
+                dense: true,
+                icon: Icons.folder_outlined,
+                label: controls.workspaceLabel,
+                onTap: enabled
+                    ? () => showRemoteWorkspaceSheet(context, controls)
+                    : null,
+              ),
+              const SizedBox(width: 6),
+            ],
             DlCapsule(
               dense: true,
-              icon: Icons.tune,
-              label: controls.presetLabel,
+              icon: Icons.auto_awesome_outlined,
+              label: controls.modelLabel,
               onTap: enabled
-                  ? () => showRemotePresetSheet(context, controls)
+                  ? () => showRemoteModelSheet(context, controls)
                   : null,
             ),
             const SizedBox(width: 6),
-          ],
-          if (composing) ...[
             DlCapsule(
               dense: true,
-              icon: Icons.folder_outlined,
-              label: controls.workspaceLabel,
+              icon: Icons.shield_outlined,
+              label: controls.permissionLabel,
               onTap: enabled
-                  ? () => showRemoteWorkspaceSheet(context, controls)
+                  ? () => showRemotePermissionSheet(context, controls)
                   : null,
             ),
-            const SizedBox(width: 6),
           ],
-          DlCapsule(
-            dense: true,
-            icon: Icons.auto_awesome_outlined,
-            label: controls.modelLabel,
-            onTap: enabled
-                ? () => showRemoteModelSheet(context, controls)
-                : null,
-          ),
-          const SizedBox(width: 6),
-          DlCapsule(
-            dense: true,
-            icon: Icons.shield_outlined,
-            label: controls.permissionLabel,
-            onTap: enabled
-                ? () => showRemotePermissionSheet(context, controls)
-                : null,
-          ),
-        ],
+        ),
       ),
     );
   }
