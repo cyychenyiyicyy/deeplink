@@ -92,6 +92,16 @@ class MediaPicker {
     return _pick('pickFiles', <String, Object?>{'max': max});
   }
 
+  /// 选一个压缩包（导入历史用），**不设大小上限**。
+  ///
+  /// 跟 [pickFiles] 的区别：这里把选中的包整份拷进 `filesDir/imports/`，不跳过
+  /// 大文件、也不裁剪内容（流式解析要靠完整文件），所以几个 G 的导出包也能进来。
+  /// 拷完由调用方负责删掉。取消或失败返回 null。
+  static Future<PickedMedia?> pickArchive() async {
+    final picked = await _pick('pickArchive', <String, Object?>{'max': 1});
+    return picked.isEmpty ? null : picked.first;
+  }
+
   static Future<List<PickedMedia>> _pick(
     String method,
     Map<String, Object?> arguments,

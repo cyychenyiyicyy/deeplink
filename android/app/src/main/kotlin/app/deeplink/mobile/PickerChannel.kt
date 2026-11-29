@@ -46,6 +46,9 @@ internal class PickerChannel(activity: Activity) {
 
         private const val DIRECTORY = "attachments"
 
+        /** Where picked archives wait while they are imported. */
+        private const val ARCHIVE_DIRECTORY = "imports"
+
         /** Files above this size are skipped without being copied. */
         private const val MAX_FILE_BYTES = 20L * 1024L * 1024L
 
@@ -57,7 +60,7 @@ internal class PickerChannel(activity: Activity) {
         private val EMPTY: List<Map<String, Any?>> = emptyList()
     }
 
-    private enum class Kind { IMAGES, FILES }
+    private enum class Kind { IMAGES, FILES, ARCHIVE }
 
     /** One in-flight picker; only a single system dialog can be open at a time. */
     private class Pending(
@@ -85,6 +88,7 @@ internal class PickerChannel(activity: Activity) {
         val kind = when (call.method) {
             "pickImages" -> Kind.IMAGES
             "pickFiles" -> Kind.FILES
+            "pickArchive" -> Kind.ARCHIVE
             else -> {
                 result.notImplemented()
                 return
@@ -108,8 +112,12 @@ internal class PickerChannel(activity: Activity) {
         )
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            type = if (kind == Kind.IMAGES) "image/*" else "*/*"
-            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            type = when (kind) {
+                Kind.IMAGES -> "image/*"
+                Kind.ARCHIVE -> "application/zip"
+                Kind.FILES -> "*/*"
+            }
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, kind != Kind.ARCHIVE)
         }
         pending = operation
         try {
@@ -158,6 +166,7 @@ internal class PickerChannel(activity: Activity) {
                     when (operation.kind) {
                         Kind.IMAGES -> saveImage(activity, uri, operation.maxEdge, operation.maxBytes)
                         Kind.FILES -> saveFile(activity, uri)
+                        Kind.ARCHIVE -> saveArchive(activity, uri)
                     }
                 } catch (_: OutOfMemoryError) {
                     null
@@ -277,6 +286,53 @@ internal class PickerChannel(activity: Activity) {
                 "name" to (entry?.name?.takeIf(String::isNotBlank) ?: "file_" + System.currentTimeMillis()),
                 "mime" to mime,
                 "bytes" to copied.toInt(),
+            )
+        } catch (_: Exception) {
+            file.delete()
+            return null
+        }
+    }
+
+    /**
+     * Copies a picked archive into `filesDir/imports` with **no size cap**: the history
+     * importer streams the ZIP from here, so the copy must not truncate it. The file is
+     * removed by the Dart side once the import is over.
+     */
+    private fun saveArchive(activity: Activity, uri: Uri): Map<String, Any?>? {
+        val resolver = activity.contentResolver
+        val entry = entryOf(resolver, uri)
+        val name = entry?.name?.takeIf(String::isNotBlank)
+            ?: "archive_" + System.currentTimeMillis()
+        val mime = resolver.getType(uri)?.takeIf(String::isNotBlank) ?: "application/zip"
+        val directory = File(activity.filesDir, ARCHIVE_DIRECTORY)
+        if (!directory.isDirectory) directory.mkdirs()
+        val file = File(
+            directory,
+            UUID.randomUUID().toString() + "-" + name.replace(Regex("[^\\w.\\-]+"), "_").take(80),
+        )
+        var copied = 0L
+        try {
+            val input = resolver.openInputStream(uri) ?: return null
+            input.use { source ->
+                FileOutputStream(file).use { sink ->
+                    val buffer = ByteArray(256 * 1024)
+                    while (true) {
+                        val read = source.read(buffer)
+                        if (read <= 0) break
+                        copied += read
+                        sink.write(buffer, 0, read)
+                    }
+                }
+            }
+            if (copied <= 0L) {
+                file.delete()
+                return null
+            }
+            return mapOf(
+                "path" to file.absolutePath,
+                "name" to name,
+                "mime" to mime,
+                "bytes" to copied,
             )
         } catch (_: Exception) {
             file.delete()

@@ -217,6 +217,7 @@ class ChatMessage {
     'reasoning': reasoning,
     'status': status.name,
     'error': error,
+    if (images.isNotEmpty) 'images': [for (final path in images) path],
     if (searches.isNotEmpty)
       'searches': [for (final search in searches) search.toJson()],
   };

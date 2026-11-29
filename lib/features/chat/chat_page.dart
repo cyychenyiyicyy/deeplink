@@ -14,6 +14,7 @@ import '../pets/pet_stage.dart';
 import '../pets/pet_state.dart';
 import '../search/search_widgets.dart';
 import 'chat_controller.dart';
+import 'import/import_sheet.dart';
 import 'chat_models.dart';
 
 class ChatPage extends ConsumerWidget {
@@ -95,6 +96,15 @@ class ChatPage extends ConsumerWidget {
                                 ),
                                 if (!sideBySide)
                                   IconButton(
+                                    tooltip: '导入 DeepSeek 历史',
+                                    icon: const Icon(
+                                      Icons.move_to_inbox_outlined,
+                                    ),
+                                    onPressed: () =>
+                                        showDeepSeekImport(context, ref),
+                                  ),
+                                if (!sideBySide)
+                                  IconButton(
                                     tooltip: '新对话',
                                     icon: const Icon(Icons.add),
                                     onPressed: controller.newSession,
@@ -128,7 +138,7 @@ class ChatPage extends ConsumerWidget {
   }
 }
 
-class _History extends StatefulWidget {
+class _History extends ConsumerStatefulWidget {
   const _History({
     required this.sessions,
     required this.activeId,
@@ -142,10 +152,10 @@ class _History extends StatefulWidget {
   final VoidCallback onNew;
 
   @override
-  State<_History> createState() => _HistoryState();
+  ConsumerState<_History> createState() => _HistoryState();
 }
 
-class _HistoryState extends State<_History> {
+class _HistoryState extends ConsumerState<_History> {
   String _query = '';
 
   @override
@@ -176,6 +186,19 @@ class _HistoryState extends State<_History> {
                   ),
                   onChanged: (value) =>
                       setState(() => _query = value.trim().toLowerCase()),
+                ),
+                const SizedBox(height: 4),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: () => showDeepSeekImport(context, ref),
+                    icon: const Icon(Icons.move_to_inbox_outlined, size: 18),
+                    label: const Text('导入 DeepSeek 历史'),
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                  ),
                 ),
               ],
             ),
