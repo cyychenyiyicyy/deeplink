@@ -20,6 +20,7 @@ import 'host_ui.dart';
 import 'interaction_panel.dart';
 import '../../platform/media_picker.dart';
 import 'session_control_sheets.dart';
+import 'send_attachments.dart';
 import 'session_controls.dart';
 import 'running_status.dart';
 import 'workspace_files.dart';
@@ -172,38 +173,6 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
   }
 
   /// 把待发附件变成 prompt 的 content 块：图片直接 base64，文件先换回执。
-  Future<List<Map<String, Object?>>> _attachmentBlocks(
-    DshSession session,
-  ) async {
-    final blocks = <Map<String, Object?>>[];
-    for (final image in _pickedImages) {
-      try {
-        final bytes = await image.file.readAsBytes();
-        blocks.add({
-          'type': 'image',
-          'mediaType': image.mime,
-          'data': base64Encode(bytes),
-          if (image.name.isNotEmpty) 'name': image.name,
-        });
-      } catch (_) {
-        continue;
-      }
-    }
-    for (final file in _pickedFiles) {
-      try {
-        final receipt = await widget.connection.uploadFile(
-          session,
-          bytes: await file.file.readAsBytes(),
-          name: file.name,
-        );
-        blocks.add({'type': 'file', 'receiptId': receipt});
-      } catch (error) {
-        if (mounted) showHostError(context, error);
-      }
-    }
-    return blocks;
-  }
-
   /// 审批 / 提问都显示在会话页内部（输入框上方），不占全屏。
   Future<void> _answerApproval(bool allow) async {
     final approval = _pendingApprovals.firstOrNull;
@@ -584,30 +553,10 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
     final mode = _mode;
     setState(() => _sending = true);
     try {
-      var session = widget.session;
-      if (session == null) {
-        // 先建会话（带上模式与工作区），把模型/权限落到它上面，再发消息；
-        // 失败时输入框里的字原样留着，可以直接再点发送。
-        session = await widget.connection.createSession(
-          cwd: _cwd,
-          workspaceId: _controls.workspaceId,
-          agentPreset: _controls.preset,
-        );
-        final problems = await _controls.applyTo(session.id, all: true);
-        await widget.connection.prompt(session, text);
-        await _rememberControls();
-        if (!mounted) return;
-        _draft.clear();
-        if (problems.isNotEmpty) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('部分设置没有生效：${problems.join('；')}')),
-          );
-        }
-        widget.onCreated?.call(session);
-        return;
-      }
-      if (!_applied) {
-        final problems = await _controls.applyTo(session.id);
+      // 已经有会话时，先把还没落地的设置补上；新对话在 create 回调里做。
+      final existing = widget.session;
+      if (existing != null && !_applied) {
+        final problems = await _controls.applyTo(existing.id);
         _applied = true;
         await _rememberControls();
         if (problems.isNotEmpty && mounted) {
@@ -616,22 +565,44 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
           );
         }
       }
-      final running = _running;
+      final running = existing != null && _running;
       if (running && mode == RemoteSendMode.interrupt) {
-        await widget.connection.stop(session);
+        await widget.connection.stop(existing);
       }
-      final blocks = await _attachmentBlocks(session);
-      await widget.connection.prompt(
-        session,
-        text,
+      // 新对话与已有会话走同一条发送路径：附件（图片内联、文件先传）跟消息一起发。
+      final result = await sendPromptWithAttachments(
+        connection: widget.connection,
+        session: existing,
+        create: () async {
+          final created = await widget.connection.createSession(
+            cwd: _cwd,
+            workspaceId: _controls.workspaceId,
+            agentPreset: _controls.preset,
+          );
+          final problems = await _controls.applyTo(created.id, all: true);
+          await _rememberControls();
+          if (problems.isNotEmpty && mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('部分设置没有生效：${problems.join('；')}')),
+            );
+          }
+          return created;
+        },
+        text: text,
+        images: _pickedImages,
+        files: _pickedFiles,
         mode: running && mode == RemoteSendMode.steer ? 'steer' : 'queue',
-        blocks: blocks,
       );
-      if (mounted) {
-        setState(() {
-          _pickedImages.clear();
-          _pickedFiles.clear();
-        });
+      if (!mounted) return;
+      setState(() {
+        _pickedImages.clear();
+        _pickedFiles.clear();
+      });
+      if (result.created) widget.onCreated?.call(result.session);
+      if (result.imagesAsFiles) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('这个模型读不了图片，已经改成文件发过去了。')));
       }
       if (running && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -1640,7 +1611,7 @@ class _NewConversationHint extends StatelessWidget {
   }
 }
 
-class _Messages extends StatelessWidget {
+class _Messages extends StatefulWidget {
   const _Messages({
     required this.timeline,
     required this.paging,
@@ -1746,72 +1717,183 @@ class _Messages extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) {
-    final rows = timeline.rows.toList(growable: false);
-    final files = _deliveries(rows);
-    final shown = _pieces(timeline).reversed.toList(growable: false);
-    final head = files.isEmpty ? 0 : 1;
-    return ListView.builder(
-      controller: controller,
-      reverse: true,
-      padding: const EdgeInsets.fromLTRB(DlSpace.gutter, 10, DlSpace.gutter, 6),
-      itemCount: shown.length + head + (timeline.hasMore ? 1 : 0),
-      itemBuilder: (context, index) {
-        // reverse 列表里 index 0 是最底下：交付文件卡固定放在会话末尾。
-        if (index == 0 && head == 1) {
-          return Padding(
-            padding: const EdgeInsets.only(top: 12, bottom: 2),
-            child: _DeliveryCard(
-              files: files,
-              offline: offline || session == null,
-              onOpen: (file) =>
-                  openWorkspaceFile(context, connection, session!, file.path),
-            ),
-          );
-        }
-        final position = index - head;
-        if (position == shown.length) {
-          return Padding(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            child: Center(
-              child: TextButton(
-                onPressed: paging || offline ? null : onOlder,
-                child: const Text('加载更早消息'),
-              ),
-            ),
-          );
-        }
-        final piece = shown[position];
-        // reverse 视图里「上面」是索引更大的那一项。
-        final aboveKind = position + 1 < shown.length
-            ? shown[position + 1].kind
-            : null;
-        final gap = piece is _FoldPiece
-            ? DlSpace.inTurn
-            : _gap(aboveKind, piece.kind);
-        return Padding(
-          key: ValueKey(piece.key),
-          padding: EdgeInsets.only(top: gap, bottom: 0),
-          child: switch (piece) {
-            _RowPiece(:final row) => _TimelineItem(
-              line: row,
-              connection: connection,
-              session: session,
-              offline: offline || session == null,
-            ),
-            _FoldPiece() => _TurnFold(
-              piece: piece,
-              connection: connection,
-              session: session,
-              offline: offline || session == null,
-            ),
-          },
-        );
-      },
-    );
+  State<_Messages> createState() => _MessagesState();
+}
+
+class _MessagesState extends State<_Messages> {
+  /// 自动翻页的节流。
+  DateTime _lastAuto = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// 主机说还有，但翻上来没有新东西：不再自动问第二次。
+  bool _stalled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleFill();
   }
 
-  bool get more => timeline.hasMore;
+  @override
+  void didUpdateWidget(_Messages oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.session?.id != widget.session?.id) {
+      _stalled = false;
+      _lastAuto = DateTime.fromMillisecondsSinceEpoch(0);
+    }
+    _scheduleFill();
+  }
+
+  bool get _canAutoLoad =>
+      widget.timeline.hasMore &&
+      !widget.paging &&
+      !widget.offline &&
+      widget.session != null &&
+      !_stalled;
+
+  /// 一屏还没铺满、主机又还有更早的消息：自己往上补，别让用户对着空白等。
+  void _scheduleFill() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_canAutoLoad) return;
+      final controller = widget.controller;
+      if (!controller.hasClients) return;
+      // reverse 列表里 extentAfter 就是「离更早那端还有多远」。
+      if (controller.position.extentAfter > 240) return;
+      unawaited(_autoLoad());
+    });
+  }
+
+  /// 往更早那边翻一页。翻完还是没铺满就继续补。
+  Future<void> _autoLoad() async {
+    if (!_canAutoLoad) return;
+    final now = DateTime.now();
+    // 一节一节往上补，别把主机刷爆。
+    if (now.difference(_lastAuto) < const Duration(milliseconds: 450)) return;
+    _lastAuto = now;
+    final before = widget.timeline.firstSequence;
+    await widget.onOlder();
+    if (!mounted) return;
+    if (widget.timeline.firstSequence == before) {
+      _stalled = true;
+      return;
+    }
+    _scheduleFill();
+  }
+
+  /// 慢慢往上滑、离更早那端还剩不到一屏时就自动加载。
+  bool _onScroll(ScrollNotification notification) {
+    if (notification.metrics.axis != Axis.vertical) return false;
+    if (!_canAutoLoad) return false;
+    if (notification.metrics.extentAfter < 560) {
+      // 滚动通知是在布局/绘制里发出来的，这时候 setState 会被拦；挪到帧后。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_autoLoad());
+      });
+    }
+    return false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final timeline = widget.timeline;
+    final rows = timeline.rows.toList(growable: false);
+    final files = _Messages._deliveries(rows);
+    final shown = _Messages._pieces(timeline).reversed.toList(growable: false);
+    final head = files.isEmpty ? 0 : 1;
+    return NotificationListener<ScrollNotification>(
+      onNotification: _onScroll,
+      child: ListView.builder(
+        controller: widget.controller,
+        reverse: true,
+        padding: const EdgeInsets.fromLTRB(
+          DlSpace.gutter,
+          10,
+          DlSpace.gutter,
+          6,
+        ),
+        itemCount: shown.length + head + (timeline.hasMore ? 1 : 0),
+        itemBuilder: (context, index) {
+          // reverse 列表里 index 0 是最底下：交付文件卡固定放在会话末尾。
+          if (index == 0 && head == 1) {
+            return Padding(
+              padding: const EdgeInsets.only(top: 12, bottom: 2),
+              child: _DeliveryCard(
+                files: files,
+                offline: widget.offline || widget.session == null,
+                onOpen: (file) => openWorkspaceFile(
+                  context,
+                  widget.connection,
+                  widget.session!,
+                  file.path,
+                ),
+              ),
+            );
+          }
+          final position = index - head;
+          if (position == shown.length) {
+            // 上面这格是「更早的消息」：平时不占地方（滑到顶自动加载），
+            // 正在翻页时给个转圈，离线时才留一个按钮兜底。
+            if (widget.paging) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    SizedBox.square(
+                      dimension: 12,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.6,
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '正在加载更早的消息…',
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }
+            if (!widget.offline) return const SizedBox.shrink();
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Center(
+                child: TextButton(onPressed: null, child: const Text('加载更早消息')),
+              ),
+            );
+          }
+          final piece = shown[position];
+          // reverse 视图里「上面」是索引更大的那一项。
+          final aboveKind = position + 1 < shown.length
+              ? shown[position + 1].kind
+              : null;
+          final gap = piece is _FoldPiece
+              ? DlSpace.inTurn
+              : _Messages._gap(aboveKind, piece.kind);
+          return Padding(
+            key: ValueKey(piece.key),
+            padding: EdgeInsets.only(top: gap, bottom: 0),
+            child: switch (piece) {
+              _RowPiece(:final row) => _TimelineItem(
+                line: row,
+                connection: widget.connection,
+                session: widget.session,
+                offline: widget.offline || widget.session == null,
+              ),
+              _FoldPiece() => _TurnFold(
+                piece: piece,
+                connection: widget.connection,
+                session: widget.session,
+                offline: widget.offline || widget.session == null,
+              ),
+            },
+          );
+        },
+      ),
+    );
+  }
 }
 
 /// 列表里的一项：一条原始行，或者一轮折叠。

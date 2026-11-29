@@ -479,11 +479,25 @@ Object? unwrapDshResult(Object? result) {
   if (result case {'ok': true}) return null;
   if (result case {'ok': false, 'error': final Map error}) {
     final message = error['message'];
-    final code = error['code'];
+    // 主机把「为什么」放在 code / reason / data.reason 里都见过，都收着：
+    // 调用方要靠它分辨「模型不吃图片」这类可以退一步的情况。
+    final code = _errorReason(error);
     throw DshException(
       message is String && message.isNotEmpty ? message : '主机拒绝了请求。',
-      code: code is String && code.isNotEmpty ? code : null,
+      code: code,
     );
   }
   throw const DshException('主机拒绝了请求或返回格式不受支持。');
+}
+
+String? _errorReason(Map error) {
+  for (final candidate in [
+    error['code'],
+    error['reason'],
+    if (error['data'] case final Map data) data['reason'],
+    if (error['details'] case final Map details) details['reason'],
+  ]) {
+    if (candidate is String && candidate.isNotEmpty) return candidate;
+  }
+  return null;
 }
