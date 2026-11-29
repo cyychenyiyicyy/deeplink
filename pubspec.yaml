@@ -1,7 +1,7 @@
 name: deeplink
 description: A Material 3 client for model APIs and remote DSH hosts.
 publish_to: none
-version: 0.2.0-dev.10+11
+version: 0.2.0-dev.11+12
 
 environment:
   sdk: ^3.13.0
@@ -39,3 +39,6 @@ flutter:
   assets:
     - assets/catalog/catalog.json
     - assets/catalog/providers.json
+    - assets/pets/indigo-whale/
+    - assets/pets/pixel-fish/
+    - assets/pets/cloud-puff/
