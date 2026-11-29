@@ -12,6 +12,8 @@ import 'platform/app_foreground.dart';
 import 'ui/deeplink_ui.dart';
 
 void main() {
+  // 必须在任何 WidgetsBinding.instance 之前调用：否则 release 包里直接黑屏。
+  WidgetsFlutterBinding.ensureInitialized();
   AppForegroundWatcher.install();
   runApp(const ProviderScope(child: DeeplinkApp()));
 }

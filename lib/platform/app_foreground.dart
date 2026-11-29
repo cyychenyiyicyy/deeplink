@@ -10,10 +10,15 @@ class AppForegroundWatcher extends WidgetsBindingObserver {
 
   static AppForegroundWatcher install() {
     final watcher = AppForegroundWatcher._();
-    WidgetsBinding.instance.addObserver(watcher);
-    appInForeground.value =
-        WidgetsBinding.instance.lifecycleState == null ||
-        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    try {
+      final binding = WidgetsBinding.instance;
+      binding.addObserver(watcher);
+      final state = binding.lifecycleState;
+      appInForeground.value =
+          state == null || state == AppLifecycleState.resumed;
+    } catch (_) {
+      // 绑定没准备好也不能影响启动：默认当成前台，后面靠生命周期回调纠正。
+    }
     return watcher;
   }
 
