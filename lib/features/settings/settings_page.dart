@@ -13,6 +13,9 @@ import '../../data/notification_settings.dart';
 import '../../data/ui_settings.dart';
 import '../../platform/app_notifications.dart';
 import '../../ui/deeplink_ui.dart';
+import '../../app_info.dart';
+import '../../data/update_settings.dart';
+import '../update/update_ui.dart';
 import '../hosts/host_controller.dart';
 
 class SettingsPage extends ConsumerWidget {
@@ -111,6 +114,8 @@ class SettingsPage extends ConsumerWidget {
             ],
             const Divider(height: 24),
             const _NotificationTiles(),
+            const Divider(height: 24),
+            const _UpdateTiles(),
           ],
         ),
       ),
@@ -120,6 +125,56 @@ class SettingsPage extends ConsumerWidget {
 
 String _protocolLabel(ModelProtocol protocol) =>
     protocol == ModelProtocol.anthropic ? 'Anthropic 兼容' : 'OpenAI 兼容';
+
+/// 关于与更新：当前版本、检查更新、预览版本渠道、启动时自动检查。
+class _UpdateTiles extends ConsumerWidget {
+  const _UpdateTiles();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final theme = Theme.of(context);
+    final settings =
+        ref.watch(updateSettingsProvider).value ?? const UpdateSettings();
+    final prefs = ref.read(updateSettingsProvider.notifier);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(0, 6, 0, 2),
+          child: Text('关于与更新', style: theme.textTheme.titleMedium),
+        ),
+        ListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.system_update_outlined),
+          title: const Text('检查更新'),
+          subtitle: Text('当前版本 $appVersion'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => checkForUpdates(context),
+        ),
+        SwitchListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          secondary: const Icon(Icons.science_outlined),
+          title: const Text('预览版本（dev 渠道）'),
+          subtitle: const Text('打开后连 -dev.N 的测试版一起检查'),
+          value: settings.previewChannel,
+          onChanged: prefs.setPreviewChannel,
+        ),
+        SwitchListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          secondary: const Icon(Icons.autorenew),
+          title: const Text('启动时自动检查'),
+          subtitle: const Text('发现新版本时弹一次提示'),
+          value: settings.autoCheck,
+          onChanged: prefs.setAutoCheck,
+        ),
+        const SizedBox(height: 8),
+      ],
+    );
+  }
+}
 
 /// 通知与后台：完成提醒、审批/提问提醒、前台服务保活、电池优化。
 class _NotificationTiles extends ConsumerStatefulWidget {

@@ -8,7 +8,12 @@ import 'features/hosts/host_page.dart';
 import 'features/hosts/host_controller.dart';
 import 'features/models/model_picker_page.dart';
 import 'features/settings/settings_page.dart';
+import 'data/update_settings.dart';
+import 'features/update/update_ui.dart';
 import 'platform/app_foreground.dart';
+
+import 'dart:async';
+
 import 'ui/deeplink_ui.dart';
 
 void main() {
@@ -105,7 +110,7 @@ class DeeplinkApp extends ConsumerWidget {
   }
 }
 
-class _AppShell extends ConsumerWidget {
+class _AppShell extends ConsumerStatefulWidget {
   const _AppShell({required this.path, required this.child});
 
   final String path;
@@ -121,12 +126,36 @@ class _AppShell extends ConsumerWidget {
   static const _selectedIcons = [Icons.chat_bubble, Icons.dns, Icons.settings];
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final index = _routes.indexOf(path);
+  ConsumerState<_AppShell> createState() => _AppShellState();
+}
+
+class _AppShellState extends ConsumerState<_AppShell> {
+  static bool _updateChecked = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // 启动后检查一次更新；失败与「已是最新」都不打扰，只有新版本才弹窗。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_updateChecked || !mounted) return;
+      _updateChecked = true;
+      final settings =
+          ref.read(updateSettingsProvider).value ?? const UpdateSettings();
+      if (!settings.autoCheck) return;
+      unawaited(checkForUpdates(context, quiet: true));
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final path = widget.path;
+    final child = widget.child;
+    final index = _AppShell._routes.indexOf(path);
+
     final remoteOpen =
         path == '/hosts' &&
         ref.watch(hostProvider.select((host) => host.connection != null));
-    void navigate(int target) => context.go(_routes[target]);
+    void navigate(int target) => context.go(_AppShell._routes[target]);
     return LayoutBuilder(
       builder: (context, constraints) {
         final wide = constraints.maxWidth >= 600;
@@ -156,11 +185,11 @@ class _AppShell extends ConsumerWidget {
                           onDestinationSelected: navigate,
                           labelType: NavigationRailLabelType.all,
                           destinations: [
-                            for (var i = 0; i < _routes.length; i++)
+                            for (var i = 0; i < _AppShell._routes.length; i++)
                               NavigationRailDestination(
-                                icon: Icon(_icons[i]),
-                                selectedIcon: Icon(_selectedIcons[i]),
-                                label: Text(_labels[i]),
+                                icon: Icon(_AppShell._icons[i]),
+                                selectedIcon: Icon(_AppShell._selectedIcons[i]),
+                                label: Text(_AppShell._labels[i]),
                               ),
                           ],
                         ),
@@ -179,11 +208,11 @@ class _AppShell extends ConsumerWidget {
                   selectedIndex: index,
                   onDestinationSelected: navigate,
                   destinations: [
-                    for (var i = 0; i < _routes.length; i++)
+                    for (var i = 0; i < _AppShell._routes.length; i++)
                       NavigationDestination(
-                        icon: Icon(_icons[i]),
-                        selectedIcon: Icon(_selectedIcons[i]),
-                        label: _labels[i],
+                        icon: Icon(_AppShell._icons[i]),
+                        selectedIcon: Icon(_AppShell._selectedIcons[i]),
+                        label: _AppShell._labels[i],
                       ),
                   ],
                 )
