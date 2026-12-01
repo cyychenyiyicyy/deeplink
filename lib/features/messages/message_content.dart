@@ -3,8 +3,6 @@ import 'dart:async';
 // MarkdownBody still uses the Flutter SDK's Material types.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart' as core;
-// ignore: deprecated_member_use
-import 'package:flutter_localizations/flutter_localizations.dart' as core_l10n;
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_markdown_plus_latex/flutter_markdown_plus_latex.dart';
 import 'package:markdown/markdown.dart' as md;
@@ -164,14 +162,10 @@ class _MessageContentState extends State<MessageContent> {
               );
       },
     );
-    return Localizations.override(
-      context: context,
-      delegates: const [
-        // ignore: deprecated_member_use
-        core_l10n.GlobalMaterialLocalizations.delegate,
-      ],
-      child: core.Theme(data: markdownTheme, child: body),
-    );
+    // 只补 SDK 的 Theme（字号、颜色都跟着这里走）。MaterialLocalizations 不用在这里
+    // 局部 override：选择条会挂到根 Overlay 上，取的是根上的那套，
+    // 见 lib/app_localizations.dart。
+    return core.Theme(data: markdownTheme, child: body);
   }
 }
 

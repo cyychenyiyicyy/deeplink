@@ -1,7 +1,12 @@
+// 消息正文（flutter_markdown_plus）还在用 SDK 里那份 Material，选择条要的
+// 主题与本地化得从根上给：见 app_localizations.dart 里的说明。
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart' as sdk_ui;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'app_localizations.dart';
 import 'data/ui_settings.dart';
 import 'features/chat/chat_page.dart';
 import 'features/hosts/host_page.dart';
@@ -47,9 +52,11 @@ final _router = GoRouter(
 class DeeplinkApp extends ConsumerWidget {
   const DeeplinkApp({super.key});
 
+  static const _seed = Color(0xFF5459A4);
+
   ThemeData _theme(Brightness brightness) {
     final scheme = ColorScheme.fromSeed(
-      seedColor: const Color(0xFF5459A4),
+      seedColor: _seed,
       brightness: brightness,
     );
     return ThemeData(
@@ -100,11 +107,21 @@ class DeeplinkApp extends ConsumerWidget {
       darkTheme: _theme(Brightness.dark),
       locale: const Locale('zh'),
       supportedLocales: const [Locale('zh')],
-      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      localizationsDelegates: deeplinkLocalizationsDelegates,
       routerConfig: _router,
-      builder: (context, child) => DlTypeScale(
-        chatScale: scale,
-        child: child ?? const SizedBox.shrink(),
+      // 再包一层 SDK 的 Theme：文字选择条是 SDK 的 Material 画的、又挂在根 Overlay 上，
+      // 只认 `package:flutter/material.dart` 那份 Theme，不包的话暗色下会是白卡片。
+      builder: (context, child) => sdk_ui.Theme(
+        data: sdk_ui.ThemeData(
+          colorScheme: sdk_ui.ColorScheme.fromSeed(
+            seedColor: _seed,
+            brightness: Theme.of(context).brightness,
+          ),
+        ),
+        child: DlTypeScale(
+          chatScale: scale,
+          child: child ?? const SizedBox.shrink(),
+        ),
       ),
     );
   }
