@@ -414,6 +414,59 @@ class DlReveal extends StatelessWidget {
   );
 }
 
+/// 回到会话最底部的悬浮键：往上翻历史时出现，点一下回到底部并继续跟随。
+///
+/// 放在消息列表右下角（`Positioned` 里用），不抢输入框的位置。
+class DlScrollToBottom extends StatelessWidget {
+  const DlScrollToBottom({
+    super.key,
+    required this.visible,
+    required this.onTap,
+  });
+
+  final bool visible;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final duration = DlMotion.of(context, DlMotion.quick);
+    return IgnorePointer(
+      ignoring: !visible,
+      child: AnimatedOpacity(
+        opacity: visible ? 1 : 0,
+        duration: duration,
+        child: AnimatedScale(
+          scale: visible ? 1 : 0.86,
+          duration: duration,
+          curve: DlMotion.glide,
+          child: Tooltip(
+            message: '回到底部',
+            child: Material(
+              color: scheme.surfaceContainerHigh,
+              elevation: 1.5,
+              shadowColor: scheme.shadow.withValues(alpha: 0.18),
+              shape: const CircleBorder(),
+              child: InkWell(
+                customBorder: const CircleBorder(),
+                onTap: visible ? onTap : null,
+                child: SizedBox.square(
+                  dimension: 38,
+                  child: Icon(
+                    Icons.arrow_downward_rounded,
+                    size: 19,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// 首次出现时淡入 + 轻微上移。
 class DlFadeIn extends StatefulWidget {
   const DlFadeIn({super.key, required this.child, this.delay = Duration.zero});

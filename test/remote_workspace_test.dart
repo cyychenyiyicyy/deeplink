@@ -33,9 +33,7 @@ class _RemoteHost extends HostController {
 }
 
 void main() {
-  testWidgets('remote workspace replaces the rail and offers new sessions', (
-    tester,
-  ) async {
+  testWidgets('远程会话留在主界面里：宽屏保留侧栏，手机用抽屉', (tester) async {
     FlutterSecureStorage.setMockInitialValues({
       'deeplink.remote.cache.enabled': 'false',
     });
@@ -97,8 +95,10 @@ void main() {
     expect(find.byType(NavigationRail), findsOneWidget);
     await tester.tap(find.text('主机'));
     await tester.pumpAndSettle();
-    expect(find.byType(NavigationRail), findsNothing);
-    expect(find.byTooltip('返回主导航'), findsOneWidget);
+    // 远程会话不再把主导航（侧栏）顶掉，也不再靠「返回主导航」回去。
+    expect(find.byType(NavigationRail), findsOneWidget);
+    expect(find.byTooltip('返回主导航'), findsNothing);
+    expect(find.byTooltip('返回会话列表'), findsNothing);
     expect(find.text('旧远程会话'), findsOneWidget);
     // 新对话不再问工作目录、也不预建会话。
     await tester.tap(find.widgetWithText(FilledButton, '新对话'));
@@ -115,14 +115,17 @@ void main() {
           .toList(),
       ['session/create', 'session/prompt'],
     );
+    // 手机：没有返回键，会话列表走抽屉；底部导航仍然在。
     await tester.binding.setSurfaceSize(const Size(390, 740));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('返回会话列表'));
+    expect(find.byType(NavigationBar), findsOneWidget);
+    expect(find.byTooltip('返回会话列表'), findsNothing);
+    await tester.tap(find.byTooltip('会话列表'));
     await tester.pumpAndSettle();
     expect(find.text('旧远程会话'), findsOneWidget);
-    await tester.tap(find.byTooltip('返回主导航'));
+    await tester.tap(find.text('旧远程会话'));
     await tester.pumpAndSettle();
-    expect(find.byType(NavigationBar), findsOneWidget);
+    expect(find.text('旧远程会话'), findsWidgets);
     expect(tester.takeException(), isNull);
   });
 }

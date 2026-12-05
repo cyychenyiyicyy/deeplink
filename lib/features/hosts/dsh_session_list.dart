@@ -21,7 +21,7 @@ class DshSessionList extends StatefulWidget {
     required this.onAction,
     required this.onMenu,
     required this.onReconnect,
-    this.onBack,
+    this.onCollapse,
     this.busy = false,
     this.reconnecting = false,
     this.retry = 0,
@@ -37,7 +37,9 @@ class DshSessionList extends StatefulWidget {
   final Future<void> Function(String action, DshSession session) onAction;
   final VoidCallback onMenu;
   final VoidCallback onReconnect;
-  final VoidCallback? onBack;
+
+  /// 宽屏上把这条栏收起来；为空时不显示收起键（手机抽屉里不需要）。
+  final VoidCallback? onCollapse;
   final bool busy;
   final bool reconnecting;
   final int retry;
@@ -210,12 +212,6 @@ class _DshSessionListState extends State<DshSessionList> {
           padding: const EdgeInsets.fromLTRB(6, 4, 6, 0),
           child: Row(
             children: [
-              if (widget.onBack case final back?)
-                _RoundKey(
-                  tooltip: '返回主导航',
-                  icon: Icons.arrow_back,
-                  onTap: back,
-                ),
               const SizedBox(width: 4),
               Expanded(
                 child: Column(
@@ -284,6 +280,12 @@ class _DshSessionListState extends State<DshSessionList> {
                 icon: Icons.tune,
                 onTap: widget.onMenu,
               ),
+              if (widget.onCollapse case final collapse?)
+                _RoundKey(
+                  tooltip: '收起会话列表',
+                  icon: Icons.chevron_left,
+                  onTap: collapse,
+                ),
             ],
           ),
         ),

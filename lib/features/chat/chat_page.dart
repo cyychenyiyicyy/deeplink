@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../data/sidebar_settings.dart';
 import '../../platform/media_picker.dart';
 import '../../ui/deeplink_ui.dart';
 import '../models/model_picker_page.dart';
@@ -14,7 +15,6 @@ import '../pets/pet_stage.dart';
 import '../pets/pet_state.dart';
 import '../search/search_widgets.dart';
 import 'chat_controller.dart';
-import 'import/import_sheet.dart';
 import 'chat_models.dart';
 
 class ChatPage extends ConsumerWidget {
@@ -38,18 +38,11 @@ class ChatPage extends ConsumerWidget {
             return LayoutBuilder(
               builder: (context, constraints) {
                 final sideBySide = constraints.maxWidth >= 770;
+                final historyOpen = ref.watch(localSidebarOpenProvider);
                 return Row(
                   children: [
-                    if (sideBySide) ...[
-                      SizedBox(
-                        width: 220,
-                        child: _History(
-                          sessions: state.sessions,
-                          activeId: state.activeId,
-                          onSelect: controller.select,
-                          onNew: controller.newSession,
-                        ),
-                      ),
+                    if (sideBySide && historyOpen) ...[
+                      const SizedBox(width: 220, child: _History(inline: true)),
                       const SizedBox(width: 12),
                     ],
                     Expanded(
@@ -70,19 +63,19 @@ class ChatPage extends ConsumerWidget {
                                       context: context,
                                       showDragHandle: true,
                                       useSafeArea: true,
-                                      builder: (sheetContext) => _History(
-                                        sessions: state.sessions,
-                                        activeId: state.activeId,
-                                        onSelect: (id) {
-                                          controller.select(id);
-                                          Navigator.of(sheetContext).pop();
-                                        },
-                                        onNew: () {
-                                          controller.newSession();
-                                          Navigator.of(sheetContext).pop();
-                                        },
-                                      ),
+                                      builder: (_) =>
+                                          const _History(inSheet: true),
                                     ),
+                                  )
+                                else if (!historyOpen)
+                                  IconButton(
+                                    tooltip: '展开会话列表',
+                                    icon: const Icon(
+                                      Icons.view_sidebar_outlined,
+                                    ),
+                                    onPressed: () => ref
+                                        .read(localSidebarOpenProvider.notifier)
+                                        .setOpen(true),
                                   ),
                                 Expanded(
                                   child: Text(
@@ -94,16 +87,7 @@ class ChatPage extends ConsumerWidget {
                                         .titleMedium,
                                   ),
                                 ),
-                                if (!sideBySide)
-                                  IconButton(
-                                    tooltip: '导入 DeepSeek 历史',
-                                    icon: const Icon(
-                                      Icons.move_to_inbox_outlined,
-                                    ),
-                                    onPressed: () =>
-                                        showDeepSeekImport(context, ref),
-                                  ),
-                                if (!sideBySide)
+                                if (!sideBySide || !historyOpen)
                                   IconButton(
                                     tooltip: '新对话',
                                     icon: const Icon(Icons.add),
@@ -139,17 +123,13 @@ class ChatPage extends ConsumerWidget {
 }
 
 class _History extends ConsumerStatefulWidget {
-  const _History({
-    required this.sessions,
-    required this.activeId,
-    required this.onSelect,
-    required this.onNew,
-  });
+  const _History({this.inline = false, this.inSheet = false});
 
-  final List<ChatSession> sessions;
-  final String activeId;
-  final ValueChanged<String> onSelect;
-  final VoidCallback onNew;
+  /// 宽屏上那条常驻的历史栏（可以收起）。
+  final bool inline;
+
+  /// 手机底部弹层里的一份（选完要关掉弹层）。
+  final bool inSheet;
 
   @override
   ConsumerState<_History> createState() => _HistoryState();
@@ -158,11 +138,40 @@ class _History extends ConsumerStatefulWidget {
 class _HistoryState extends ConsumerState<_History> {
   String _query = '';
 
+  /// 只盯「会话列表」真正会变的东西：刷新一屏正文时整页会有十几帧，
+  /// 历史栏没必要跟着重建。
+  String _signature(ChatState state) => [
+    state.activeId,
+    for (final session in state.sessions)
+      '${session.id}\u0000${session.title}\u0000'
+          '${session.messages.lastOrNull?.status.name}',
+  ].join('\u0001');
+
   @override
   Widget build(BuildContext context) {
-    final matches = widget.sessions
+    // 签名变了才重建（只在标题 / 运行状态 / 当前会话变化时）。
+    ref.watch(
+      chatProvider.select((value) {
+        final state = value.value;
+        return state == null ? '' : _signature(state);
+      }),
+    );
+    final sessions = ref.read(chatProvider).value?.sessions ?? const [];
+    final activeId = ref.read(chatProvider).value?.activeId;
+    final controller = ref.read(chatProvider.notifier);
+    final matches = sessions
         .where((session) => session.title.toLowerCase().contains(_query))
         .toList();
+    void select(String id) {
+      controller.select(id);
+      if (widget.inSheet) Navigator.of(context).pop();
+    }
+
+    void create() {
+      controller.newSession();
+      if (widget.inSheet) Navigator.of(context).pop();
+    }
+
     return SafeArea(
       top: false,
       child: Column(
@@ -172,8 +181,30 @@ class _HistoryState extends ConsumerState<_History> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (widget.inline)
+                  Row(
+                    children: [
+                      Text(
+                        '本地会话',
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                      const Spacer(),
+                      SizedBox.square(
+                        dimension: 32,
+                        child: IconButton(
+                          tooltip: '收起会话列表',
+                          padding: EdgeInsets.zero,
+                          iconSize: 19,
+                          onPressed: () => ref
+                              .read(localSidebarOpenProvider.notifier)
+                              .setOpen(false),
+                          icon: const Icon(Icons.chevron_left),
+                        ),
+                      ),
+                    ],
+                  ),
                 FilledButton.tonalIcon(
-                  onPressed: widget.onNew,
+                  onPressed: create,
                   icon: const Icon(Icons.add),
                   label: const Text('新对话'),
                 ),
@@ -186,19 +217,6 @@ class _HistoryState extends ConsumerState<_History> {
                   ),
                   onChanged: (value) =>
                       setState(() => _query = value.trim().toLowerCase()),
-                ),
-                const SizedBox(height: 4),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton.icon(
-                    onPressed: () => showDeepSeekImport(context, ref),
-                    icon: const Icon(Icons.move_to_inbox_outlined, size: 18),
-                    label: const Text('导入 DeepSeek 历史'),
-                    style: TextButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                    ),
-                  ),
                 ),
               ],
             ),
@@ -219,7 +237,7 @@ class _HistoryState extends ConsumerState<_History> {
                           type: MaterialType.transparency,
                           child: ListTile(
                             dense: true,
-                            selected: session.id == widget.activeId,
+                            selected: session.id == activeId,
                             selectedTileColor: Theme.of(context)
                                 .colorScheme
                                 .secondaryContainer,
@@ -241,7 +259,7 @@ class _HistoryState extends ConsumerState<_History> {
                                     ),
                                   )
                                 : null,
-                            onTap: () => widget.onSelect(session.id),
+                            onTap: () => select(session.id),
                           ),
                         ),
                       );
@@ -269,6 +287,69 @@ class _ChatConversationState extends ConsumerState<_ChatConversation> {
   );
   final _scroll = ScrollController();
   final _perches = PetPerchRegistry();
+
+  /// 反向列表里 offset 0 就是底部；只有本来贴底时才跟随新内容。
+  bool _pinned = true;
+  double _scrollExtent = 0;
+  bool _extentKnown = false;
+
+  bool _onScroll(ScrollNotification notification) {
+    if (notification.metrics.axis != Axis.vertical) return false;
+    // 正文里的可选文本、输入框内部也有 Scrollable，只认消息列表自己那个。
+    if (notification.depth != 0) return false;
+    if (_jumpingToBottom) return false;
+    _updatePinned(notification.metrics.pixels <= 24);
+    return false;
+  }
+
+  /// 正在执行「回到底部」的动画：这段时间别让补偿打断它。
+  bool _jumpingToBottom = false;
+
+  void _updatePinned(bool value) {
+    if (value == _pinned) return;
+    _pinned = value;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  /// 生成中的新内容会把旧内容往上顶：用户在读旧消息时补偿滚动位置，
+  /// 让眼前那段字不动。
+  bool _onMetrics(ScrollMetricsNotification notification) {
+    if (notification.depth != 0) return false;
+    final max = notification.metrics.maxScrollExtent;
+    final delta = max - _scrollExtent;
+    _scrollExtent = max;
+    if (!_extentKnown) {
+      _extentKnown = true;
+      return false;
+    }
+    if (delta <= 0 || _pinned || _jumpingToBottom || !_scroll.hasClients) {
+      return false;
+    }
+    final target = (_scroll.offset + delta).clamp(0.0, max);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) return;
+      _scroll.jumpTo(target.clamp(0.0, _scroll.position.maxScrollExtent));
+    });
+    return false;
+  }
+
+  void _scrollToBottom() {
+    if (!_scroll.hasClients) return;
+    _jumpingToBottom = true;
+    _updatePinned(true);
+    _scroll
+        .animateTo(
+          0,
+          duration: DlMotion.of(context, DlMotion.standard),
+          curve: DlMotion.std,
+        )
+        .whenComplete(() {
+          _jumpingToBottom = false;
+          if (mounted) _updatePinned(true);
+        });
+  }
 
   @override
   void didUpdateWidget(covariant _ChatConversation oldWidget) {
@@ -340,34 +421,72 @@ class _ChatConversationState extends ConsumerState<_ChatConversation> {
                             ),
                           ),
                         )
-                      : ListView.builder(
-                          controller: _scroll,
-                          reverse: true,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 10,
-                          ),
-                          itemCount: session.messages.length,
-                          itemBuilder: (context, index) {
-                            final message = session
-                                .messages[session.messages.length - 1 - index];
-                            return Center(
-                              child: ConstrainedBox(
-                                constraints: const BoxConstraints(
-                                  maxWidth: 720,
-                                ),
-                                child: _MessageTile(
-                                  message: message,
-                                  onRetry:
-                                      index == 0 &&
-                                          canRetry &&
-                                          message.role == MessageRole.assistant
-                                      ? () => controller.send(retry: true)
-                                      : null,
+                      : Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            NotificationListener<ScrollMetricsNotification>(
+                              onNotification: _onMetrics,
+                              child: NotificationListener<ScrollNotification>(
+                                onNotification: _onScroll,
+                                child: ListView.builder(
+                                  controller: _scroll,
+                                  reverse: true,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 10,
+                                  ),
+                                  itemCount: session.messages.length,
+                                  // 消息只会在末尾追加：按「从头数第几条」做键，
+                                  // 展开过的思考块不会因为下标平移自己收起来。
+                                  findChildIndexCallback: (key) {
+                                    if (key is! ValueKey<String>) return null;
+                                    final fromStart = int.tryParse(
+                                      key.value.replaceFirst('msg-', ''),
+                                    );
+                                    if (fromStart == null) return null;
+                                    final index =
+                                        session.messages.length - 1 - fromStart;
+                                    return index < 0 ? null : index;
+                                  },
+                                  itemBuilder: (context, index) {
+                                    final fromStart =
+                                        session.messages.length - 1 - index;
+                                    final message = session.messages[fromStart];
+                                    return RepaintBoundary(
+                                      key: ValueKey('msg-$fromStart'),
+                                      child: Center(
+                                        child: ConstrainedBox(
+                                          constraints: const BoxConstraints(
+                                            maxWidth: 720,
+                                          ),
+                                          child: _MessageTile(
+                                            message: message,
+                                            onRetry:
+                                                index == 0 &&
+                                                    canRetry &&
+                                                    message.role ==
+                                                        MessageRole.assistant
+                                                ? () => controller.send(
+                                                    retry: true,
+                                                  )
+                                                : null,
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  },
                                 ),
                               ),
-                            );
-                          },
+                            ),
+                            Positioned(
+                              right: 14,
+                              bottom: 10,
+                              child: DlScrollToBottom(
+                                visible: !_pinned,
+                                onTap: _scrollToBottom,
+                              ),
+                            ),
+                          ],
                         ),
                 ),
                 PetPerch(
@@ -472,6 +591,7 @@ class _ChatConversationState extends ConsumerState<_ChatConversation> {
                                                 return;
                                               }
                                               if (_scroll.hasClients) {
+                                                _pinned = true;
                                                 _scroll.jumpTo(0);
                                               }
                                               controller.send();

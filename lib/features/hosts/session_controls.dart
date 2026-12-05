@@ -146,6 +146,12 @@ class SessionControls extends ChangeNotifier {
   List<AgentPresetOption> presets = const [];
   List<WorkspaceOption> workspaces = const [];
 
+  /// 主机的「默认目录」（DSH 的默认工作区）。新对话没选工作区时用的就是它；
+  /// 名字取主机给的 title（通常是目录名），取不到时回落到「主机默认目录」。
+  DshWorkspace? defaultWorkspace;
+  bool defaultWorkspaceLoaded = false;
+  bool defaultWorkspaceLoading = false;
+
   RemoteModel? model;
   String? effort;
   String? permission;
@@ -180,6 +186,70 @@ class SessionControls extends ChangeNotifier {
           .firstOrNull
           ?.title ??
       '工作区';
+
+  /// 与默认目录同路径的工作区（有重复时只显示那一条，加「默认」标记）。
+  WorkspaceOption? get defaultWorkspaceMatch {
+    final path = defaultWorkspace?.path;
+    if (path == null || path.isEmpty) return null;
+    return workspaces
+        .where((option) => _samePath(option.path, path))
+        .firstOrNull;
+  }
+
+  /// 默认目录显示成什么：优先用列表里同名那条的标题，保证「显示到一样的」。
+  String get defaultWorkspaceLabel =>
+      defaultWorkspaceMatch?.title ?? defaultWorkspace?.name ?? '';
+
+  /// 没选工作区时显示「默认 · 目录名」；已经选了就显示那个工作区的名字。
+  String get workspaceDisplayLabel {
+    if (workspaceId != null) {
+      return workspaces
+              .where((option) => option.id == workspaceId)
+              .firstOrNull
+              ?.title ??
+          workspaceLabel;
+    }
+    final name = defaultWorkspaceLabel;
+    return name.isEmpty ? '默认目录' : '默认 · $name';
+  }
+
+  /// 读主机的默认目录（`workspace/initializeDefault` 会复用已存在的那个）。
+  /// 老主机没有这个接口时静默放弃，界面回落成「主机默认目录」。
+  Future<void> loadDefaultWorkspace() async {
+    if (defaultWorkspaceLoaded || defaultWorkspaceLoading) return;
+    defaultWorkspaceLoading = true;
+    _notify();
+    try {
+      final raw = await connection.call(
+        'workspace/initializeDefault',
+        const <String, Object?>{},
+      );
+      final value = raw is Map ? raw['workspace'] : null;
+      defaultWorkspace = DshWorkspace.parse(value);
+      // initializeDefault 可能刚把它建出来：重读一次列表，重复时才能合并显示。
+      if (defaultWorkspace != null) {
+        final list = await connection.workspaces();
+        workspaces = [
+          for (final item in list)
+            WorkspaceOption(item.id, item.name, item.path),
+        ];
+      }
+    } catch (_) {
+      // 保持 defaultWorkspace 为空即可。
+    }
+    defaultWorkspaceLoading = false;
+    defaultWorkspaceLoaded = true;
+    _notify();
+  }
+
+  static bool _samePath(String a, String b) {
+    String norm(String value) => value
+        .trim()
+        .replaceAll('\\', '/')
+        .replaceAll(RegExp(r'/+$'), '')
+        .toLowerCase();
+    return norm(a) == norm(b);
+  }
 
   String _effortName(RemoteModel model, String id) =>
       model.efforts.where((effort) => effort.id == id).firstOrNull?.name ?? id;

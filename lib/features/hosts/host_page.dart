@@ -1,9 +1,9 @@
 import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../data/sidebar_settings.dart';
 import '../../ui/deeplink_ui.dart';
 import 'dsh_client.dart';
 import 'dsh_conversation_page.dart';
@@ -30,6 +30,7 @@ class _HostPageState extends ConsumerState<HostPage> {
       if (mounted) unawaited(ref.read(hostProvider.notifier).restoreLast());
     });
     // 主机不会推会话状态，列表里的「运行中」靠这个定时刷新才不会一直是旧的。
+    // 静默刷新：不抬 busy，列表顶部那条进度条就不会每 15 秒闪一下。
     _poll = Timer.periodic(const Duration(seconds: 15), (_) {
       if (!mounted) return;
       final host = ref.read(hostProvider);
@@ -39,7 +40,7 @@ class _HostPageState extends ConsumerState<HostPage> {
           host.connection!.cachedOnly) {
         return;
       }
-      unawaited(ref.read(hostProvider.notifier).refresh());
+      unawaited(ref.read(hostProvider.notifier).refresh(silent: true));
     });
   }
 
@@ -223,9 +224,19 @@ class _HostPageState extends ConsumerState<HostPage> {
     }
     return LayoutBuilder(
       builder: (context, constraints) {
-        final wide = constraints.maxWidth >= 760;
+        // 这里是扣掉主导航栏之后的宽度；和本地会话的 770 门槛保持一致。
+        final wide = constraints.maxWidth >= 770;
         final session = host.active;
-        final list = DshSessionList(
+        final composing = host.composing;
+        final showDetail = wide || session != null || composing;
+        final listOpen = ref.watch(remoteSidebarOpenProvider);
+        // 太窄的时候不给收起（收起来就没地方展开回来了）。
+        final canCollapse = wide && constraints.maxWidth >= 860;
+
+        Widget sessionList({
+          VoidCallback? onCollapse,
+          ValueChanged<DshSession>? onOpen,
+        }) => DshSessionList(
           transport: link.transport,
           sessions: host.sessions,
           selectedId: host.activeId,
@@ -233,60 +244,106 @@ class _HostPageState extends ConsumerState<HostPage> {
           reconnecting: host.reconnecting,
           retry: host.retry,
           error: host.error,
-          onBack: () => context.go('/'),
-          onOpen: controller.select,
+          onCollapse: onCollapse,
+          onOpen: onOpen ?? controller.select,
           onNew: controller.startCompose,
           onRefresh: controller.refresh,
           onAction: _action,
           onMenu: () => unawaited(_manage(link, host)),
           onReconnect: () => unawaited(controller.reconnect()),
         );
-        final composing = host.composing;
-        final detail = composing
+
+        Widget conversation({
+          Widget? drawer,
+          VoidCallback? onSessions,
+          VoidCallback? onBackToList,
+          IconData sessionsIcon = Icons.menu,
+        }) => composing
             ? DshConversationPage(
                 key: const ValueKey('compose'),
                 connection: link,
                 embedded: true,
-                onSessions: wide ? null : controller.startCompose,
+                drawer: drawer,
+                onSessions: onSessions,
+                onBackToList: onBackToList,
+                sessionsIcon: sessionsIcon,
                 onCreated: (created) {
                   controller.select(created);
                   unawaited(controller.refresh());
                 },
               )
             : session == null
-            ? _NoSession(onSessions: wide ? null : null)
+            ? _NoSession(onShowSessions: listOpen ? null : onSessions)
             : DshConversationPage(
                 key: ValueKey((link, session.id)),
                 connection: link,
                 session: session,
                 embedded: true,
-                onSessions: wide ? null : () => controller.select(null),
+                drawer: drawer,
+                onSessions: onSessions,
+                onBackToList: onBackToList,
+                sessionsIcon: sessionsIcon,
               );
-        final showDetail = wide || session != null || composing;
-        return Row(
-          children: [
-            if (wide)
-              SizedBox(
-                width: constraints.maxWidth >= 1050 ? 320 : 284,
-                child: Material(
-                  color: scheme.surfaceContainerLow,
-                  child: SafeArea(right: false, child: list),
+
+        final listWidth = constraints.maxWidth >= 1050 ? 320.0 : 284.0;
+        if (wide) {
+          // 宽度掉到不够收起时，宁可把列表显示出来，也不能让入口消失。
+          final showList = listOpen || !canCollapse;
+          return Row(
+            children: [
+              if (showList)
+                SizedBox(
+                  width: listWidth,
+                  child: Material(
+                    color: scheme.surfaceContainerLow,
+                    child: SafeArea(
+                      right: false,
+                      child: sessionList(
+                        onCollapse: canCollapse
+                            ? () => ref
+                                  .read(remoteSidebarOpenProvider.notifier)
+                                  .setOpen(false)
+                            : null,
+                      ),
+                    ),
+                  ),
+                ),
+              Expanded(
+                child: conversation(
+                  onSessions: listOpen || !canCollapse
+                      ? null
+                      : () => ref
+                            .read(remoteSidebarOpenProvider.notifier)
+                            .setOpen(true),
+                  sessionsIcon: Icons.view_sidebar_outlined,
                 ),
               ),
-            if (wide) Expanded(child: detail),
-            if (!wide)
-              Expanded(
-                child: showDetail
-                    ? PopScope(
-                        canPop: false,
-                        onPopInvokedWithResult: (didPop, _) {
-                          if (!didPop) controller.select(null);
-                        },
-                        child: detail,
-                      )
-                    : SafeArea(top: false, child: list),
+            ],
+          );
+        }
+
+        if (!showDetail) {
+          return SafeArea(top: false, child: sessionList());
+        }
+
+        // 手机：会话列表放进抽屉（还是「左边那条栏」），不再是一个带返回键的
+        // 独立页面；主界面的底部导航也一直留着。
+        return conversation(
+          onBackToList: () => controller.select(null),
+          drawer: Drawer(
+            width: (constraints.maxWidth * 0.86).clamp(260.0, 340.0),
+            backgroundColor: scheme.surfaceContainerLow,
+            child: Builder(
+              builder: (drawerContext) => SafeArea(
+                child: sessionList(
+                  onOpen: (picked) {
+                    Scaffold.of(drawerContext).closeDrawer();
+                    controller.select(picked);
+                  },
+                ),
               ),
-          ],
+            ),
+          ),
         );
       },
     );
@@ -294,9 +351,10 @@ class _HostPageState extends ConsumerState<HostPage> {
 }
 
 class _NoSession extends StatelessWidget {
-  const _NoSession({this.onSessions});
+  const _NoSession({this.onShowSessions});
 
-  final VoidCallback? onSessions;
+  /// 列表被收起时给一个展开入口，别让人对着空页没处点。
+  final VoidCallback? onShowSessions;
 
   @override
   Widget build(BuildContext context) {
@@ -322,6 +380,14 @@ class _NoSession extends StatelessWidget {
                 color: scheme.onSurfaceVariant,
               ),
             ),
+            if (onShowSessions case final show?) ...[
+              const SizedBox(height: 12),
+              FilledButton.tonalIcon(
+                onPressed: show,
+                icon: const Icon(Icons.view_sidebar_outlined, size: 18),
+                label: const Text('展开会话列表'),
+              ),
+            ],
           ],
         ),
       ),

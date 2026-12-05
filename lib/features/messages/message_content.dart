@@ -65,7 +65,9 @@ class _MessageContentState extends State<MessageContent> {
       _update = null;
       _rendered = widget.text;
     } else if (_rendered != widget.text) {
-      _update ??= Timer(const Duration(milliseconds: 65), () {
+      // Markdown 重排不便宜：和上游合批（controller 里 ~45ms）错开一点，
+      // 稳定在 ~18fps 的重排频率，滚动时不会跟主线程抢帧。
+      _update ??= Timer(const Duration(milliseconds: 55), () {
         _update = null;
         if (mounted) setState(() => _rendered = widget.text);
       });

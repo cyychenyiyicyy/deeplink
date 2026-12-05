@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../ui/deeplink_ui.dart';
@@ -66,7 +68,7 @@ class RemoteControlBar extends StatelessWidget {
               DlCapsule(
                 dense: true,
                 icon: Icons.folder_outlined,
-                label: controls.workspaceLabel,
+                label: controls.workspaceDisplayLabel,
                 onTap: enabled
                     ? () => showRemoteWorkspaceSheet(context, controls)
                     : null,
@@ -422,59 +424,125 @@ Future<void> showRemotePresetSheet(
 Future<void> showRemoteWorkspaceSheet(
   BuildContext context,
   SessionControls controls,
-) => showModalBottomSheet<void>(
-  context: context,
-  useSafeArea: true,
-  showDragHandle: true,
-  builder: (_) => AnimatedBuilder(
-    animation: controls,
-    builder: (context, _) => SafeArea(
-      top: false,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-            child: Text('工作区', style: Theme.of(context).textTheme.titleSmall),
-          ),
-          ListTile(
-            dense: true,
-            leading: Icon(
-              controls.workspaceId == null
-                  ? Icons.radio_button_checked
-                  : Icons.radio_button_off,
-              size: 20,
-            ),
-            title: const Text('主机默认目录'),
-            onTap: () {
-              controls.selectWorkspace(null);
-              Navigator.of(context).pop();
-            },
-          ),
-          for (final option in controls.workspaces)
-            ListTile(
-              dense: true,
-              leading: Icon(
-                option.id == controls.workspaceId
-                    ? Icons.radio_button_checked
-                    : Icons.radio_button_off,
-                size: 20,
+) {
+  // 打开时补读一次默认目录：页面初始化时它可能还没回来。
+  unawaited(controls.loadDefaultWorkspace());
+  return showModalBottomSheet<void>(
+    context: context,
+    useSafeArea: true,
+    showDragHandle: true,
+    builder: (_) => AnimatedBuilder(
+      animation: controls,
+      builder: (context, _) {
+        final theme = Theme.of(context);
+        final match = controls.defaultWorkspaceMatch;
+        final defaultName = controls.defaultWorkspaceLabel;
+        final defaultPath = controls.defaultWorkspace?.path ?? '';
+        final defaultShown = match == null;
+        return SafeArea(
+          top: false,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                child: Text('工作区', style: theme.textTheme.titleSmall),
               ),
-              title: Text(option.title),
-              subtitle: Text(
-                option.path,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              onTap: () {
-                controls.selectWorkspace(option.id);
-                Navigator.of(context).pop();
-              },
-            ),
-          const SizedBox(height: 8),
-        ],
-      ),
+              // 默认目录和列表里某条重复时，不重复列两遍：那一条自己带「默认」。
+              if (defaultShown)
+                ListTile(
+                  dense: true,
+                  leading: Icon(
+                    controls.workspaceId == null
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_off,
+                    size: 20,
+                  ),
+                  title: Text(
+                    defaultName.isEmpty ? '主机默认目录' : '主机默认 · $defaultName',
+                  ),
+                  subtitle: defaultPath.isEmpty
+                      ? null
+                      : Text(
+                          defaultPath,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                  trailing: controls.defaultWorkspaceLoading
+                      ? const SizedBox.square(
+                          dimension: 14,
+                          child: CircularProgressIndicator(strokeWidth: 1.8),
+                        )
+                      : null,
+                  onTap: () {
+                    controls.selectWorkspace(null);
+                    Navigator.of(context).pop();
+                  },
+                ),
+              for (final option in controls.workspaces)
+                ListTile(
+                  dense: true,
+                  leading: Icon(
+                    (match != null
+                            ? option.id == match.id &&
+                                  controls.workspaceId == null
+                            : option.id == controls.workspaceId)
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_off,
+                    size: 20,
+                  ),
+                  title: Row(
+                    children: [
+                      Flexible(child: Text(option.title)),
+                      if (option.id == match?.id) ...[
+                        const SizedBox(width: 6),
+                        _DefaultBadge(theme: theme),
+                      ],
+                    ],
+                  ),
+                  subtitle: Text(
+                    option.path,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  onTap: () {
+                    controls.selectWorkspace(
+                      option.id == match?.id ? null : option.id,
+                    );
+                    Navigator.of(context).pop();
+                  },
+                ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        );
+      },
     ),
-  ),
-);
+  );
+}
+
+/// 「默认」小标：表示这一条就是主机没选工作区时用的那个目录。
+class _DefaultBadge extends StatelessWidget {
+  const _DefaultBadge({required this.theme});
+  final ThemeData theme;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = theme.colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+      decoration: ShapeDecoration(
+        color: scheme.secondaryContainer,
+        shape: DlShape.pill,
+      ),
+      child: Text(
+        '默认',
+        style: theme.textTheme.labelSmall?.copyWith(
+          fontSize: 10,
+          color: scheme.onSecondaryContainer,
+        ),
+      ),
+    );
+  }
+}

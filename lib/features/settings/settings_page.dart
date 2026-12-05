@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../chat/chat_controller.dart';
 import '../chat/chat_models.dart';
+import '../chat/import/import_sheet.dart';
 import '../chat/model_api_client.dart';
 import '../models/model_catalog.dart';
 import '../pets/pet_library.dart';
@@ -75,7 +76,7 @@ class SettingsPage extends ConsumerWidget {
                     MaterialPageRoute(builder: (_) => const HostCachePage()),
                   ),
             ),
-            const SizedBox(height: 14),
+            const Divider(height: 24),
             Text('模型供应商', style: theme.textTheme.titleLarge),
             const SizedBox(height: 8),
             if (chat.isLoading) const LinearProgressIndicator(),
@@ -121,6 +122,16 @@ class SettingsPage extends ConsumerWidget {
             const _NotificationTiles(),
             const Divider(height: 24),
             const _UpdateTiles(),
+            const Divider(height: 24),
+            Text('数据', style: theme.textTheme.titleMedium),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.move_to_inbox_outlined),
+              title: const Text('导入 DeepSeek 历史'),
+              subtitle: const Text('从官方导出的 zip 恢复本地会话、思考与图片'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => showDeepSeekImport(context, ref),
+            ),
           ],
         ),
       ),

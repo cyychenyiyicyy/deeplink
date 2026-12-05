@@ -10,7 +10,6 @@ import 'app_localizations.dart';
 import 'data/ui_settings.dart';
 import 'features/chat/chat_page.dart';
 import 'features/hosts/host_page.dart';
-import 'features/hosts/host_controller.dart';
 import 'features/models/model_picker_page.dart';
 import 'features/settings/settings_page.dart';
 import 'data/update_settings.dart';
@@ -169,9 +168,6 @@ class _AppShellState extends ConsumerState<_AppShell> {
     final child = widget.child;
     final index = _AppShell._routes.indexOf(path);
 
-    final remoteOpen =
-        path == '/hosts' &&
-        ref.watch(hostProvider.select((host) => host.connection != null));
     void navigate(int target) => context.go(_AppShell._routes[target]);
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -179,7 +175,7 @@ class _AppShellState extends ConsumerState<_AppShell> {
         return Scaffold(
           body: SafeArea(
             bottom: false,
-            child: wide && !remoteOpen
+            child: wide
                 ? Row(
                     children: [
                       SafeArea(
@@ -218,9 +214,7 @@ class _AppShellState extends ConsumerState<_AppShell> {
                 : child,
           ),
           bottomNavigationBar:
-              !wide &&
-                  !remoteOpen &&
-                  MediaQuery.viewInsetsOf(context).bottom == 0
+              !wide && MediaQuery.viewInsetsOf(context).bottom == 0
               ? NavigationBar(
                   selectedIndex: index,
                   onDestinationSelected: navigate,

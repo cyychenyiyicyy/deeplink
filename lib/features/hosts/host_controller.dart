@@ -75,6 +75,9 @@ class HostController extends Notifier<HostState> with WidgetsBindingObserver {
   bool _restoreStarted = false;
   Timer? _gatewayCheck;
 
+  /// 正在跑的列表请求（手动或静默只留一个在途）。
+  bool _refreshing = false;
+
   @override
   HostState build() {
     WidgetsBinding.instance.addObserver(this);
@@ -94,7 +97,7 @@ class HostController extends Notifier<HostState> with WidgetsBindingObserver {
       if (host.error != null || host.connection!.cachedOnly) {
         unawaited(reconnect());
       } else {
-        unawaited(refresh(recover: true));
+        unawaited(refresh(recover: true, silent: true));
       }
     }
     unawaited(_syncNotifications());
@@ -271,18 +274,24 @@ class HostController extends Notifier<HostState> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> refresh({bool recover = false}) async {
+  /// [silent] 用于定时轮询与回前台后的补刷：不把 [HostState.busy] 抬起来，
+  /// 否则会话列表顶部那条进度条每隔十几秒就闪一次。
+  Future<void> refresh({bool recover = false, bool silent = false}) async {
     final connection = state.connection;
     if (state.busy || state.reconnecting || connection == null) return;
+    if (_refreshing) return;
+    _refreshing = true;
     final generation = _generation;
     final cache = ref.read(hostCacheProvider);
-    state = state.copyWith(
-      busy: true,
-      composing: state.composing,
-      reconnecting: state.reconnecting,
-      retry: state.retry,
-      error: state.error,
-    );
+    if (!silent) {
+      state = state.copyWith(
+        busy: true,
+        composing: state.composing,
+        reconnecting: state.reconnecting,
+        retry: state.retry,
+        error: state.error,
+      );
+    }
     try {
       final sessions = await ref
           .read(dshClientProvider)
@@ -295,6 +304,8 @@ class HostController extends Notifier<HostState> with WidgetsBindingObserver {
       if (!_current(generation)) return;
       state = state.copyWith(error: _describe(error));
       if (recover) unawaited(reconnect());
+    } finally {
+      _refreshing = false;
     }
   }
 
@@ -443,7 +454,7 @@ class HostController extends Notifier<HostState> with WidgetsBindingObserver {
             state.connection == connection &&
             WidgetsBinding.instance.lifecycleState ==
                 AppLifecycleState.resumed) {
-          unawaited(refresh(recover: true));
+          unawaited(refresh(recover: true, silent: true));
         }
       });
       return;

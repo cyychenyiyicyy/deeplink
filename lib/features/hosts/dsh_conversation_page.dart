@@ -25,6 +25,13 @@ import 'session_controls.dart';
 import 'running_status.dart';
 import 'workspace_files.dart';
 
+/// 一条消息最多带多少张图片。
+///
+/// 对齐远程主机的官方上限：DSH 的 attachment store 默认
+/// `maxImagesPerMessage = 20`（单张 50MB、整条消息 200MB 由主机侧压缩与校验，
+/// 客户端这边只按张数截断）。
+const int kRemoteImageLimit = 20;
+
 /// 远程会话页。
 ///
 /// `session == null` 时是「新对话」空态：输入框就在底部，发出去才建会话
@@ -35,6 +42,9 @@ class DshConversationPage extends ConsumerStatefulWidget {
     required this.connection,
     this.session,
     this.onSessions,
+    this.sessionsIcon = Icons.arrow_back,
+    this.onBackToList,
+    this.drawer,
     this.embedded = false,
     this.onCreated,
     this.readOnly = false,
@@ -43,6 +53,13 @@ class DshConversationPage extends ConsumerStatefulWidget {
   final DshHostConnection connection;
   final DshSession? session;
   final VoidCallback? onSessions;
+  final IconData sessionsIcon;
+
+  /// 手机上系统返回键：回到会话列表（抽屉开着时先关抽屉）。
+  final VoidCallback? onBackToList;
+
+  /// 手机上的会话列表抽屉（宽屏不用，列表就在左边）。
+  final Widget? drawer;
   final bool embedded;
 
   /// 会话建好后回调（宿主控制器据此选中并刷新列表）。
@@ -59,6 +76,7 @@ class DshConversationPage extends ConsumerStatefulWidget {
 class _DshConversationPageState extends ConsumerState<DshConversationPage> {
   final _draft = TextEditingController();
   final _scroll = ScrollController();
+  final _scaffoldKey = GlobalKey<ScaffoldState>();
   final _timeline = DshTimeline();
   final _perches = PetPerchRegistry();
   late final HostCache _cache;
@@ -72,6 +90,7 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
   StreamSubscription<HostQuestionRequest>? _questionSub;
   final _hiddenIds = <String>{};
   Timer? _cacheWrite;
+  Timer? _paint;
   StreamSubscription<Object?>? _subscription;
   Timer? _snapshotTimeout;
   bool _loading = true;
@@ -86,6 +105,11 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
   bool _cached = false;
   bool _changed = false;
 
+  /// 消息列表是否贴着底部（反向列表里 offset 0 就是底）。
+  bool _pinned = true;
+  double _scrollExtent = 0;
+  bool _extentKnown = false;
+
   bool _lastRunning = false;
 
   bool get _composing => widget.session == null;
@@ -99,6 +123,8 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
     _timeline.running = widget.session?.running ?? false;
     if (!widget.connection.cachedOnly) {
       unawaited(_controls.load().then((_) => _restoreControls()));
+      // 新对话：把主机的默认目录名字读回来，工作区胶囊上直接显示「默认 · 名字」。
+      if (_composing) unawaited(_controls.loadDefaultWorkspace());
       if (widget.session != null && !widget.readOnly) _listenInteractions();
     }
     unawaited(_start());
@@ -142,7 +168,7 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
             ListTile(
               leading: const Icon(Icons.image_outlined),
               title: const Text('图片'),
-              subtitle: const Text('会先压缩，最多 4 张'),
+              subtitle: const Text('会先压缩，一条消息最多 $kRemoteImageLimit 张'),
               onTap: () => Navigator.of(sheet).pop('image'),
             ),
             ListTile(
@@ -158,11 +184,23 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
     );
     if (choice == null || !mounted) return;
     if (choice == 'image') {
-      final picked = await MediaPicker.pickImages(max: 4);
+      final room = kRemoteImageLimit - _pickedImages.length;
+      if (room <= 0) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('一条消息最多 $kRemoteImageLimit 张图片。')),
+        );
+        return;
+      }
+      final picked = await MediaPicker.pickImages(max: room);
       if (picked.isEmpty || !mounted) return;
       setState(() {
-        _pickedImages.addAll(picked.take(4 - _pickedImages.length));
+        _pickedImages.addAll(picked.take(room));
       });
+      if (picked.length > room && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('一条消息最多 $kRemoteImageLimit 张图片，后面的先没加。')),
+        );
+      }
     } else {
       final picked = await MediaPicker.pickFiles(max: 3);
       if (picked.isEmpty || !mounted) return;
@@ -419,29 +457,34 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
         .listen(
           (frame) {
             if (!mounted || generation != _generation) return;
-            setState(() {
-              if (frame case {
-                'type': 'snapshot',
-                'records': final List records,
-              }) {
+            final snapshot =
+                frame is Map &&
+                frame['type'] == 'snapshot' &&
+                frame['records'] is List;
+            if (snapshot) {
+              _paint?.cancel();
+              _paint = null;
+              setState(() {
                 _snapshotTimeout?.cancel();
-                final data = frame as Map;
                 _timeline.snapshot(
-                  records,
-                  hasMore: data['hasMore'] == true,
-                  projections: data['projections'],
+                  frame['records'] as List,
+                  hasMore: frame['hasMore'] == true,
+                  projections: frame['projections'],
                 );
                 _cached = false;
                 _loading = false;
                 _error = null;
                 _queueCache();
-              } else {
-                final old = _timeline.latestSequence;
-                _timeline.accept(frame);
-                if (_timeline.latestSequence != old) _queueCache();
-                if (_timeline.running) _followBottom();
-              }
-            });
+              });
+            } else {
+              // 事件先落进 timeline（同步、不能丢），界面按 ~40ms 合批刷新：
+              // token 级别的帧如果每帧都 setState，整页（含 Markdown）会被拖着
+              // 反复重排，看起来一顿一顿的。
+              final old = _timeline.latestSequence;
+              _timeline.accept(frame);
+              if (_timeline.latestSequence != old) _queueCache();
+              _schedulePaint();
+            }
             _syncRunning();
           },
           onError: (Object error) {
@@ -463,6 +506,15 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
             _reconnectHost();
           },
         );
+  }
+
+  /// 流式内容合批：最多 40ms 刷一次。
+  void _schedulePaint() {
+    if (_paint != null) return;
+    _paint = Timer(const Duration(milliseconds: 40), () {
+      _paint = null;
+      if (mounted) setState(() {});
+    });
   }
 
   void _reconnectHost() {
@@ -491,16 +543,65 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
     );
   }
 
-  void _followBottom() {
+  /// 反向列表里的「贴底」：只有本来就在底部时才跟随新内容；用户往上翻去读
+  /// 旧消息时，新内容长出来不会把他拽回底部。
+  bool _onScroll(ScrollNotification notification) {
+    if (notification.metrics.axis != Axis.vertical) return false;
+    // 消息正文里的可选文本、输入框内部也有 Scrollable，它们的通知会冒泡上来；
+    // 只认消息列表自己的那一个（深度 0）。
+    if (notification.depth != 0) return false;
+    if (_jumpingToBottom) return false;
+    _updatePinned(notification.metrics.pixels <= 24);
+    return false;
+  }
+
+  /// 正在执行「回到底部」的动画：这段时间别让补偿/翻页打断它。
+  bool _jumpingToBottom = false;
+
+  void _updatePinned(bool value) {
+    if (value == _pinned) return;
+    _pinned = value;
+    // 滚动通知可能是在布局/绘制里发出来的，挪到帧后再 setState。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  /// 内容长高时补偿滚动位置：用户在读的位置不动。
+  bool _onMetrics(ScrollMetricsNotification notification) {
+    if (notification.depth != 0) return false;
+    final max = notification.metrics.maxScrollExtent;
+    final delta = max - _scrollExtent;
+    _scrollExtent = max;
+    if (!_extentKnown) {
+      _extentKnown = true;
+      return false;
+    }
+    if (delta <= 0 || _pinned || _jumpingToBottom || !_scroll.hasClients) {
+      return false;
+    }
+    final target = (_scroll.offset + delta).clamp(0.0, max);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scroll.hasClients) return;
-      if (_scroll.offset > 120) return;
-      _scroll.animateTo(
-        0,
-        duration: DlMotion.of(context, DlMotion.standard),
-        curve: DlMotion.std,
-      );
+      _scroll.jumpTo(target.clamp(0.0, _scroll.position.maxScrollExtent));
     });
+    return false;
+  }
+
+  void _scrollToBottom() {
+    if (!_scroll.hasClients) return;
+    _jumpingToBottom = true;
+    _updatePinned(true);
+    _scroll
+        .animateTo(
+          0,
+          duration: DlMotion.of(context, DlMotion.standard),
+          curve: DlMotion.std,
+        )
+        .whenComplete(() {
+          _jumpingToBottom = false;
+          if (mounted) _updatePinned(true);
+        });
   }
 
   Future<void> _loadOlder() async {
@@ -632,6 +733,7 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
   @override
   void dispose() {
     _generation++;
+    _paint?.cancel();
     _flushCache();
     _snapshotTimeout?.cancel();
     unawaited(_subscription?.cancel());
@@ -663,222 +765,261 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
         _error != null;
     final theme = Theme.of(context);
     final rows = _timeline.rows.toList();
-    return Scaffold(
-      appBar: _bar(offline, rows.isNotEmpty),
-      body: SafeArea(
-        top: false,
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: DlSpace.readingWidth),
-            // 宠物层盖在上面：落点由下面的 PetPerch 报上来，宠物站在最高的那个
-            // 胶囊的顶边上（输入框上方那排设置胶囊）。
-            child: PetPerchScope(
-              registry: _perches,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  Column(
-                    children: [
-                      if (_loading || host?.reconnecting == true)
-                        const LinearProgressIndicator(minHeight: 2),
-                      if (_cached)
-                        _Banner(
-                          text: '正在显示本地历史',
-                          trailing: TextButton(
-                            onPressed: () {
-                              setState(() {
-                                _loading = true;
-                                _error = null;
-                              });
-                              _follow();
-                            },
-                            child: const Text('同步'),
-                          ),
-                        ),
-                      if ((host?.error ?? _error) case final value?)
-                        _Banner(
-                          text: value,
-                          error: true,
-                          trailing: TextButton(
-                            onPressed: () {
-                              if (widget.embedded) {
-                                _reconnectHost();
-                              } else {
+    return PopScope(
+      // 手机（有抽屉）时，返回键先关抽屉、再回列表；推入的独立页面照常返回。
+      canPop: widget.drawer == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        final scaffold = _scaffoldKey.currentState;
+        if (scaffold != null && scaffold.isDrawerOpen) {
+          scaffold.closeDrawer();
+          return;
+        }
+        widget.onBackToList?.call();
+      },
+      child: Scaffold(
+        key: _scaffoldKey,
+        drawer: widget.drawer,
+        appBar: _bar(offline, rows.isNotEmpty),
+        body: SafeArea(
+          top: false,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: DlSpace.readingWidth),
+              // 宠物层盖在上面：落点由下面的 PetPerch 报上来，宠物站在最高的那个
+              // 胶囊的顶边上（输入框上方那排设置胶囊）。
+              child: PetPerchScope(
+                registry: _perches,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    Column(
+                      children: [
+                        if (_loading || host?.reconnecting == true)
+                          const LinearProgressIndicator(minHeight: 2),
+                        if (_cached)
+                          _Banner(
+                            text: '正在显示本地历史',
+                            trailing: TextButton(
+                              onPressed: () {
                                 setState(() {
                                   _loading = true;
                                   _error = null;
                                 });
                                 _follow();
-                              }
-                            },
-                            child: const Text('重连'),
+                              },
+                              child: const Text('同步'),
+                            ),
                           ),
-                        ),
-                      Expanded(
-                        child: _composing && rows.isEmpty
-                            ? _NewConversationHint(running: _sending)
-                            : _Messages(
-                                timeline: _timeline,
-                                paging: _paging,
-                                offline: offline,
-                                controller: _scroll,
-                                connection: widget.connection,
-                                session: widget.session,
-                                onOlder: _loadOlder,
-                              ),
-                      ),
-                      if (widget.readOnly)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
-                          child: Row(
+                        if ((host?.error ?? _error) case final value?)
+                          _Banner(
+                            text: value,
+                            error: true,
+                            trailing: TextButton(
+                              onPressed: () {
+                                if (widget.embedded) {
+                                  _reconnectHost();
+                                } else {
+                                  setState(() {
+                                    _loading = true;
+                                    _error = null;
+                                  });
+                                  _follow();
+                                }
+                              },
+                              child: const Text('重连'),
+                            ),
+                          ),
+                        Expanded(
+                          child: Stack(
+                            fit: StackFit.expand,
                             children: [
-                              Icon(
-                                Icons.account_tree_outlined,
-                                size: 15,
-                                color: theme.colorScheme.onSurfaceVariant,
+                              NotificationListener<ScrollMetricsNotification>(
+                                onNotification: _onMetrics,
+                                child: NotificationListener<ScrollNotification>(
+                                  onNotification: _onScroll,
+                                  child: _composing && rows.isEmpty
+                                      ? _NewConversationHint(running: _sending)
+                                      : _Messages(
+                                          timeline: _timeline,
+                                          paging: _paging,
+                                          offline: offline,
+                                          controller: _scroll,
+                                          connection: widget.connection,
+                                          session: widget.session,
+                                          onOlder: _loadOlder,
+                                        ),
+                                ),
                               ),
-                              const SizedBox(width: 7),
-                              Expanded(
-                                child: Text(
-                                  '子智能体会话 · 只读，不能给它发消息',
-                                  style: theme.textTheme.bodySmall?.copyWith(
-                                    color: theme.colorScheme.onSurfaceVariant,
-                                  ),
+                              Positioned(
+                                right: 14,
+                                bottom: 10,
+                                child: DlScrollToBottom(
+                                  visible: !_pinned,
+                                  onTap: _scrollToBottom,
                                 ),
                               ),
                             ],
                           ),
                         ),
-                      if (!offline && !widget.readOnly)
-                        PetPerch(
-                          kind: PetPerchKind.capsule,
-                          child: AnimatedBuilder(
-                            animation: _controls,
-                            builder: (context, _) => RemoteControlBar(
-                              controls: _controls,
-                              composing: _composing,
-                              enabled: !_sending,
+                        if (widget.readOnly)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  Icons.account_tree_outlined,
+                                  size: 15,
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                ),
+                                const SizedBox(width: 7),
+                                Expanded(
+                                  child: Text(
+                                    '子智能体会话 · 只读，不能给它发消息',
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: theme.colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                        ),
-                      if (!offline && _hiddenWaiting > 0 && !_hasPending)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
-                          child: Material(
-                            color: theme.colorScheme.secondaryContainer,
-                            borderRadius: DlShape.radiusSm,
-                            child: InkWell(
+                        if (!offline && !widget.readOnly)
+                          PetPerch(
+                            kind: PetPerchKind.capsule,
+                            child: AnimatedBuilder(
+                              animation: _controls,
+                              builder: (context, _) => RemoteControlBar(
+                                controls: _controls,
+                                composing: _composing,
+                                enabled: !_sending,
+                              ),
+                            ),
+                          ),
+                        if (!offline && _hiddenWaiting > 0 && !_hasPending)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+                            child: Material(
+                              color: theme.colorScheme.secondaryContainer,
                               borderRadius: DlShape.radiusSm,
-                              onTap: () => setState(_hiddenIds.clear),
-                              child: Padding(
-                                padding: const EdgeInsets.fromLTRB(10, 7, 8, 7),
-                                child: Row(
-                                  children: [
-                                    const DlStatusDot(size: 6),
-                                    const SizedBox(width: 7),
-                                    Expanded(
-                                      child: Text(
-                                        _pendingQuestions.isNotEmpty
-                                            ? '主机在等你回答（$_hiddenWaiting）'
-                                            : '有 $_hiddenWaiting 项等待你确认',
-                                        style: theme.textTheme.labelMedium
-                                            ?.copyWith(
-                                              color: theme
-                                                  .colorScheme
-                                                  .onSecondaryContainer,
-                                            ),
+                              child: InkWell(
+                                borderRadius: DlShape.radiusSm,
+                                onTap: () => setState(_hiddenIds.clear),
+                                child: Padding(
+                                  padding: const EdgeInsets.fromLTRB(
+                                    10,
+                                    7,
+                                    8,
+                                    7,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      const DlStatusDot(size: 6),
+                                      const SizedBox(width: 7),
+                                      Expanded(
+                                        child: Text(
+                                          _pendingQuestions.isNotEmpty
+                                              ? '主机在等你回答（$_hiddenWaiting）'
+                                              : '有 $_hiddenWaiting 项等待你确认',
+                                          style: theme.textTheme.labelMedium
+                                              ?.copyWith(
+                                                color: theme
+                                                    .colorScheme
+                                                    .onSecondaryContainer,
+                                              ),
+                                        ),
                                       ),
-                                    ),
-                                    Icon(
-                                      Icons.chevron_right,
-                                      size: 17,
-                                      color: theme
-                                          .colorScheme
-                                          .onSecondaryContainer,
-                                    ),
-                                  ],
+                                      Icon(
+                                        Icons.chevron_right,
+                                        size: 17,
+                                        color: theme
+                                            .colorScheme
+                                            .onSecondaryContainer,
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
-                      if (!offline && _hasPending)
-                        InteractionPanel(
-                          approval: _nextApproval,
-                          question: _nextApproval == null
-                              ? _nextQuestion
-                              : null,
-                          onApproval: (allow) =>
-                              unawaited(_answerApproval(allow)),
-                          onAnswer: (answers) =>
-                              unawaited(_answerQuestions(answers)),
-                          onSkip: () => setState(() {
-                            final approval = _nextApproval;
-                            final question = _nextQuestion;
-                            if (approval != null) {
-                              _hiddenIds.add(approval.eventId);
-                            }
-                            if (question != null) {
-                              _hiddenIds.add(question.eventId);
-                            }
-                          }),
-                        ),
-                      if (!offline &&
-                          (_timeline.goal != null ||
-                              _timeline.todos.isNotEmpty ||
-                              _timeline.planMode))
-                        _GoalPlanBars(
-                          goal: _timeline.goal,
-                          planMode: _timeline.planMode,
-                          todos: _timeline.todos,
-                        ),
-                      if (!offline &&
-                          !widget.readOnly &&
-                          _timeline.queued.isNotEmpty)
-                        _QueuedBar(
-                          items: _timeline.queued,
-                          onRemove: (id) => unawaited(_removeQueued(id)),
-                        ),
-                      if (_running && !offline && !_composing)
-                        RunningStatusLine(
-                          phase: runningPhaseOf(_timeline.rows),
-                        ),
-                      if (_pickedImages.isNotEmpty || _pickedFiles.isNotEmpty)
-                        _AttachmentStrip(
-                          images: _pickedImages,
-                          files: _pickedFiles,
-                          onRemoveImage: (item) =>
-                              setState(() => _pickedImages.remove(item)),
-                          onRemoveFile: (item) =>
-                              setState(() => _pickedFiles.remove(item)),
-                        ),
-                      if (!widget.readOnly)
-                        PetPerch(
-                          kind: PetPerchKind.composer,
-                          child: _Composer(
-                            controller: _draft,
-                            enabled: !offline,
-                            sending: _sending,
-                            running: _running && !_composing,
-                            mode: _mode,
-                            onModeChanged: (value) =>
-                                setState(() => _mode = value),
-                            autofocus: _composing,
-                            placeholder: _composing ? '给主机发消息…' : '接着问…',
-                            onChanged: () => _queueCache(),
-                            onSend: () => unawaited(_send()),
-                            onStop: () => unawaited(_send(stop: true)),
-                            onAttach: () => unawaited(_pickAttachments()),
+                        if (!offline && _hasPending)
+                          InteractionPanel(
+                            approval: _nextApproval,
+                            question: _nextApproval == null
+                                ? _nextQuestion
+                                : null,
+                            onApproval: (allow) =>
+                                unawaited(_answerApproval(allow)),
+                            onAnswer: (answers) =>
+                                unawaited(_answerQuestions(answers)),
+                            onSkip: () => setState(() {
+                              final approval = _nextApproval;
+                              final question = _nextQuestion;
+                              if (approval != null) {
+                                _hiddenIds.add(approval.eventId);
+                              }
+                              if (question != null) {
+                                _hiddenIds.add(question.eventId);
+                              }
+                            }),
                           ),
-                        ),
-                    ],
-                  ),
-                  Positioned.fill(
-                    child: PetStage(
-                      mood: host?.error != null ? PetMood.error : _petMood,
+                        if (!offline &&
+                            (_timeline.goal != null ||
+                                _timeline.todos.isNotEmpty ||
+                                _timeline.planMode))
+                          _GoalPlanBars(
+                            goal: _timeline.goal,
+                            planMode: _timeline.planMode,
+                            todos: _timeline.todos,
+                          ),
+                        if (!offline &&
+                            !widget.readOnly &&
+                            _timeline.queued.isNotEmpty)
+                          _QueuedBar(
+                            items: _timeline.queued,
+                            onRemove: (id) => unawaited(_removeQueued(id)),
+                          ),
+                        if (_running && !offline && !_composing)
+                          RunningStatusLine(
+                            phase: runningPhaseOf(_timeline.rows),
+                          ),
+                        if (_pickedImages.isNotEmpty || _pickedFiles.isNotEmpty)
+                          _AttachmentStrip(
+                            images: _pickedImages,
+                            files: _pickedFiles,
+                            onRemoveImage: (item) =>
+                                setState(() => _pickedImages.remove(item)),
+                            onRemoveFile: (item) =>
+                                setState(() => _pickedFiles.remove(item)),
+                          ),
+                        if (!widget.readOnly)
+                          PetPerch(
+                            kind: PetPerchKind.composer,
+                            child: _Composer(
+                              controller: _draft,
+                              enabled: !offline,
+                              sending: _sending,
+                              running: _running && !_composing,
+                              mode: _mode,
+                              onModeChanged: (value) =>
+                                  setState(() => _mode = value),
+                              autofocus: _composing,
+                              placeholder: _composing ? '给主机发消息…' : '接着问…',
+                              onChanged: () => _queueCache(),
+                              onSend: () => unawaited(_send()),
+                              onStop: () => unawaited(_send(stop: true)),
+                              onAttach: () => unawaited(_pickAttachments()),
+                            ),
+                          ),
+                      ],
                     ),
-                  ),
-                ],
+                    Positioned.fill(
+                      child: PetStage(
+                        mood: host?.error != null ? PetMood.error : _petMood,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -897,19 +1038,23 @@ class _DshConversationPageState extends ConsumerState<DshConversationPage> {
             if (session?.cwd case final cwd? when cwd.isNotEmpty) cwd,
             widget.connection.transport,
           ].join(' · ');
+    final showMenu =
+        widget.onSessions != null || (widget.embedded && widget.drawer != null);
     return AppBar(
-      automaticallyImplyLeading: !widget.embedded,
-      leading: widget.onSessions == null
+      automaticallyImplyLeading: !widget.embedded && !showMenu,
+      leading: !showMenu
           ? null
           : SizedBox(
               width: 44,
               child: IconButton(
-                tooltip: '返回会话列表',
-                onPressed: widget.onSessions,
-                icon: const Icon(Icons.arrow_back, size: 21),
+                tooltip: '会话列表',
+                onPressed:
+                    widget.onSessions ??
+                    () => _scaffoldKey.currentState?.openDrawer(),
+                icon: Icon(widget.sessionsIcon, size: 21),
               ),
             ),
-      titleSpacing: widget.onSessions == null ? 16 : 4,
+      titleSpacing: showMenu ? 4 : 16,
       title: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
@@ -1799,11 +1944,17 @@ class _MessagesState extends State<_Messages> {
     final files = _Messages._deliveries(rows);
     final shown = _Messages._pieces(timeline).reversed.toList(growable: false);
     final head = files.isEmpty ? 0 : 1;
+    // 行是流式追加的（新的一行总是插在 index 0）：不给 ListView 这个「键 → 新
+    // 下标」的映射，它会把每个下标都当成新元素，展开中的工具调用就被收起。
+    final indexByKey = <Key, int>{
+      for (var i = 0; i < shown.length; i++) ValueKey(shown[i].key): i + head,
+    };
     return NotificationListener<ScrollNotification>(
       onNotification: _onScroll,
       child: ListView.builder(
         controller: widget.controller,
         reverse: true,
+        findChildIndexCallback: (key) => indexByKey[key],
         padding: const EdgeInsets.fromLTRB(
           DlSpace.gutter,
           10,
@@ -1872,23 +2023,25 @@ class _MessagesState extends State<_Messages> {
           final gap = piece is _FoldPiece
               ? DlSpace.inTurn
               : _Messages._gap(aboveKind, piece.kind);
-          return Padding(
+          return RepaintBoundary(
             key: ValueKey(piece.key),
-            padding: EdgeInsets.only(top: gap, bottom: 0),
-            child: switch (piece) {
-              _RowPiece(:final row) => _TimelineItem(
-                line: row,
-                connection: widget.connection,
-                session: widget.session,
-                offline: widget.offline || widget.session == null,
-              ),
-              _FoldPiece() => _TurnFold(
-                piece: piece,
-                connection: widget.connection,
-                session: widget.session,
-                offline: widget.offline || widget.session == null,
-              ),
-            },
+            child: Padding(
+              padding: EdgeInsets.only(top: gap, bottom: 0),
+              child: switch (piece) {
+                _RowPiece(:final row) => _TimelineItem(
+                  line: row,
+                  connection: widget.connection,
+                  session: widget.session,
+                  offline: widget.offline || widget.session == null,
+                ),
+                _FoldPiece() => _TurnFold(
+                  piece: piece,
+                  connection: widget.connection,
+                  session: widget.session,
+                  offline: widget.offline || widget.session == null,
+                ),
+              },
+            ),
           );
         },
       ),

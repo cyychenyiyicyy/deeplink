@@ -418,6 +418,7 @@ class ChatController extends AsyncNotifier<ChatState> {
             ? ThinkingEffort.none
             : session.effort;
         var lastSave = DateTime.now();
+        var lastPaint = DateTime.fromMillisecondsSinceEpoch(0);
         final stream = abort.isCompleted
             ? const Stream<ChatDelta>.empty()
             : client.streamReply(
@@ -440,6 +441,13 @@ class ChatController extends AsyncNotifier<ChatState> {
           final checkpoint =
               now.difference(lastSave) >= const Duration(milliseconds: 550);
           if (checkpoint) lastSave = now;
+          // token 级增量不逐条刷整页：合并到 ~45ms 一次，Markdown 不会每几
+          // 毫秒就重排一遍（那是「输出动画不流畅」的主要来源）。
+          if (now.difference(lastPaint) < const Duration(milliseconds: 45) &&
+              !checkpoint) {
+            continue;
+          }
+          lastPaint = now;
           liveSession = _sessionById(session.id)
               .copyWith(messages: [...requestMessages, reply]);
           unawaited(_update(liveSession, persist: checkpoint));
